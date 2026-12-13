@@ -2,7 +2,7 @@ use super::*;
 #[cfg(not(target_os = "macos"))]
 use crate::appearance::{section, sidebar_item};
 use crate::{appearance::glass, console::Panel};
-use gpui::TestSupportExt;
+use gpui::{Decorations, TestSupportExt, WindowButton, WindowButtonLayout};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
     CursorStyle, IntoElement, MouseButton, Render, SharedString,
@@ -248,7 +248,7 @@ impl Workspace {
             })
     }
 
-    fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn toolbar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let sql = matches!(self.active_tab(), Some(Tab::Sql { .. }));
         let output = matches!(self.active_tab(), Some(Tab::Sql { view, .. }) if view.read(cx).output_visible());
         let sidebar_icon = if self.layout.right {
@@ -264,23 +264,26 @@ impl Workspace {
                 };
                 let workspace = view.read(cx);
                 let busy = workspace.file_busy;
+                let explorer_visible = workspace.layout.explorer;
+                let has_session = workspace.session_path.is_some();
+                let recover = workspace.recover;
                 let rename = owner.clone();
                 let drafts = owner.clone();
                 let save_as = owner.clone();
                 menu = menu.item(
                     PopupMenuItem::new("New Window").on_click(|_, _, cx| open_workspace(false, cx)),
                 );
-                if !workspace.layout.explorer {
+                menu = menu.item(PopupMenuItem::new("Settings…").on_click(|_, window, cx| {
+                    crate::settings::open(window, cx);
+                }));
+                if !explorer_visible {
                     let manage = owner.clone();
                     menu = menu.item(PopupMenuItem::new("Connections…").on_click(
                         move |_, w, cx| {
                             let _ = manage.update(cx, |this, cx| this.handle(Event::Manage, w, cx));
                         },
                     ));
-                    for (label, target) in [
-                        ("Saved Queries", Panel::Saved),
-                        ("Query History", Panel::History),
-                    ] {
+                    for (label, target) in [("Query History", Panel::History)] {
                         let library = owner.clone();
                         menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
                             let _ = library.update(cx, |this, cx| this.open_library(target, w, cx));
@@ -300,10 +303,10 @@ impl Workspace {
                                 let _ = rename.update(cx, |this, cx| this.rename(w, cx));
                             }),
                         );
-                    if workspace.session_path.is_some() {
+                    if has_session {
                         menu = menu.separator().item(
                             PopupMenuItem::new("Recover Unsaved SQL Locally")
-                                .checked(workspace.recover)
+                                .checked(recover)
                                 .on_click(move |_, _, cx| {
                                     let _ = drafts.update(cx, |this, cx| this.toggle_drafts(cx));
                                 }),
@@ -313,6 +316,79 @@ impl Workspace {
                 menu
             },
         );
+        let custom_linux_controls = cfg!(target_os = "linux")
+            && matches!(window.window_decorations(), Decorations::Client { .. });
+        let layout = cx.button_layout().unwrap_or(WindowButtonLayout {
+            left: [None; gpui::MAX_BUTTONS_PER_SIDE],
+            right: [
+                Some(WindowButton::Minimize),
+                Some(WindowButton::Maximize),
+                Some(WindowButton::Close),
+            ],
+        });
+        let supported = window.window_controls();
+        let can_show = |button: &WindowButton| match button {
+            WindowButton::Close => true,
+            WindowButton::Minimize => supported.minimize,
+            WindowButton::Maximize => supported.maximize,
+        };
+        let left_controls = if custom_linux_controls {
+            layout
+                .left
+                .into_iter()
+                .flatten()
+                .filter(can_show)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let right_controls = if custom_linux_controls {
+            layout
+                .right
+                .into_iter()
+                .flatten()
+                .filter(can_show)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let control = |button: WindowButton| {
+            let (label, icon) = match button {
+                WindowButton::Close => ("Close window", IconName::X),
+                WindowButton::Minimize => ("Minimize window", IconName::Minus),
+                WindowButton::Maximize if window.is_maximized() => {
+                    ("Restore window", IconName::Copy)
+                }
+                WindowButton::Maximize => ("Maximize window", IconName::Square),
+            };
+            let control_button = Button::new(format!("window-control-{}", button.id()))
+                .ghost()
+                .w(px(30.))
+                .h(px(30.))
+                .rounded(px(15.))
+                .icon(Icon::new(icon).with_size(px(14.)))
+                .tooltip(label)
+                .accessibility_label(label)
+                .when(button == WindowButton::Close, |button| {
+                    button.hover(|style| {
+                        style
+                            .bg(cx.theme().danger_active)
+                            .text_color(cx.theme().foreground)
+                    })
+                });
+            match button {
+                WindowButton::Close => control_button.on_click(
+                    cx.listener(|this, _, window, cx| this.request_close(None, window, cx)),
+                ),
+                WindowButton::Minimize => {
+                    control_button.on_click(|_, window, _| window.minimize_window())
+                }
+                WindowButton::Maximize => {
+                    control_button.on_click(|_, window, _| window.zoom_window())
+                }
+            }
+        };
+        let left_controls = left_controls.into_iter().map(&control).collect::<Vec<_>>();
         let bar = h_flex()
             .id("file-tools")
             .flex_1()
@@ -320,6 +396,7 @@ impl Workspace {
             .h(px(58.))
             .gap_3()
             .pr_4()
+            .children(left_controls)
             .child(
                 icon_button("toggle-explorer", "Toggle sidebar", sidebar_icon).on_click(
                     cx.listener(|this, _, _, cx| {
@@ -364,6 +441,27 @@ impl Workspace {
                 )
             })
             .when(self.renaming.is_none(), |bar| bar.child(self.tab_strip(cx)))
+            .when(
+                self.status != "Ready"
+                    && self.status != "Disconnected"
+                    && !self.status.starts_with("Connected to "),
+                |bar| {
+                    let status = self.status.clone();
+                    bar.child(
+                        div()
+                            .id("workspace-status")
+                            .max_w(px(220.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.status.clone())
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(status.clone())
+                                    .build(window, cx)
+                            }),
+                    )
+                },
+            )
             .child(
                 glass(cx)
                     .when(!self.layout.explorer, |group| {
@@ -414,10 +512,11 @@ impl Workspace {
                 .h(px(58.))
                 .bg(gpui::transparent_black())
                 .border_b_0()
+                .window_controls(!custom_linux_controls)
                 .on_close_window(move |_, window, cx| {
                     let _ = owner.update(cx, |this, cx| this.request_close(None, window, cx));
                 })
-                .child(bar)
+                .child(bar.children(right_controls.into_iter().map(control)))
                 .into_any_element()
         } else {
             bar.pl_4().flex_none().w_full().into_any_element()
@@ -459,18 +558,15 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, w, cx| this.open_file(w, cx))),
             )
             .children(
-                [
-                    ("saved", "Saved queries", IconName::Bookmark, Panel::Saved),
-                    ("history", "Query history", IconName::Clock, Panel::History),
-                ]
-                .into_iter()
-                .map(|(id, label, icon, target)| {
-                    sidebar_item(id, label, icon, cx)
-                        .selected(panel == Some(target))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_library(target, window, cx);
-                        }))
-                }),
+                [("history", "Query history", IconName::Clock, Panel::History)]
+                    .into_iter()
+                    .map(|(id, label, icon, target)| {
+                        sidebar_item(id, label, icon, cx)
+                            .selected(panel == Some(target))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_library(target, window, cx);
+                            }))
+                    }),
             )
     }
 
@@ -512,50 +608,6 @@ impl Workspace {
                 .child(pane().child(view.clone()));
         }
         body
-    }
-
-    fn footer(&self, cx: &Context<Self>) -> impl IntoElement {
-        h_flex()
-            .h(px(30.))
-            .flex_none()
-            .gap_2()
-            .px_3()
-            .text_size(px(12.))
-            .text_color(cx.theme().muted_foreground)
-            .child(
-                div()
-                    .size(px(7.))
-                    .rounded_full()
-                    .bg(if self.connection.is_some() {
-                        cx.theme().success
-                    } else {
-                        cx.theme().muted_foreground.opacity(0.7)
-                    }),
-            )
-            .child(
-                div().truncate().max_w(px(250.)).child(
-                    self.connection
-                        .as_ref()
-                        .map(|c| format!("{}:{}", c.info.host, c.info.port))
-                        .unwrap_or_else(|| "Offline".into()),
-                ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(cx.theme().foreground)
-                    .when(self.status != "Ready", |d| d.child(self.status.clone())),
-            )
-            .when(self.busy(cx), |d| d.child("Working…"))
-            .when_some(
-                self.connection.as_ref().and_then(|c| c.database.as_ref()),
-                |d, db| {
-                    d.child(Icon::new(IconName::Database).xsmall())
-                        .child(div().max_w(px(220.)).truncate().child(db.clone()))
-                },
-            )
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -639,7 +691,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Reveal a newly selected tab without undoing manual horizontal scrolling.
         if self.last_visible_tab != self.active && self.renaming.is_none() {
             if let Some(index) = self.tabs.iter().position(|tab| tab.id() == self.active) {
@@ -663,8 +715,7 @@ impl Render for Workspace {
                     .bg(cx.theme().background.opacity(0.78))
                     .shadow_sm()
                     .child(self.content(cx)),
-            )
-            .child(self.footer(cx));
+            );
         let mut row = h_flex().flex_1().min_h_0().px_3().overflow_hidden();
         if self.layout.explorer && !self.layout.right {
             row = row.child(self.sidebar(cx));
@@ -691,6 +742,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &CloseWindow, w, cx| this.request_close(None, w, cx)))
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| open_workspace(false, cx)))
+            .on_action(cx.listener(|_, _: &OpenSettings, w, cx| crate::settings::open(w, cx)))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if let Some((start, width)) = this.resize {
                     if ev.pressed_button != Some(MouseButton::Left) {
@@ -711,7 +763,8 @@ impl Render for Workspace {
                     }
                 }),
             )
-            .child(self.toolbar(cx))
+            .child(self.toolbar(window, cx))
             .child(row)
+            .child(div().h(px(22.)).flex_none())
     }
 }

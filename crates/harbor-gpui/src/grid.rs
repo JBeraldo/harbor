@@ -63,6 +63,7 @@ struct Rows {
     visible: Vec<usize>,
     columns: Vec<usize>,
     widths: HashMap<usize, gpui::Pixels>,
+    sort: Option<(usize, bool)>,
     changes: HashMap<usize, RowChange>,
     selection: Selection,
 }
@@ -171,12 +172,14 @@ impl Grid {
                     data,
                     changes: HashMap::new(),
                     widths: HashMap::new(),
+                    sort: None,
                     selection: Selection::default(),
                 },
                 window,
                 cx,
             )
             .cell_selectable(true)
+            .row_header(false)
             .col_movable(false)
             .select_on_modifier_click(true)
         });
@@ -219,6 +222,20 @@ impl Grid {
     pub fn set_metadata(&mut self, metadata: Option<TableMetadata>, cx: &mut Context<Self>) {
         self.metadata = metadata;
         cx.notify();
+    }
+
+    pub fn set_sort(&mut self, column: Option<&str>, descending: bool, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let rows = table.delegate_mut();
+            rows.sort = column.and_then(|column| {
+                rows.data
+                    .columns
+                    .iter()
+                    .position(|name| name == column)
+                    .map(|column| (column, descending))
+            });
+            cx.notify();
+        });
     }
 
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {

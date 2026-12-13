@@ -24,17 +24,15 @@ impl Workspace {
             Event::Disconnected => self.change_connection(None, window, cx),
             Event::SelectDatabase(db) => {
                 if !self.busy(cx) && self.may_switch(cx) {
-                    self.pending_saved = None;
                     self.explorer
                         .update(cx, |e, cx| e.select_database(db, window, cx));
                 } else {
                     self.status = "Finish the current operation before changing databases.".into();
                 }
             }
-            Event::DatabaseFailed => self.pending_saved = None,
+            Event::DatabaseFailed => {}
             Event::DatabaseUnknown => {
                 self.known = false;
-                self.pending_saved = None;
                 if let Some(conn) = &mut self.connection {
                     conn.database = None;
                 }
@@ -49,46 +47,11 @@ impl Workspace {
                 self.explorer
                     .update(cx, |e, cx| e.set_database(db.clone(), cx));
                 self.update_consoles(window, cx);
-                if let Some((target, sql, name)) = self.pending_saved.take()
-                    && db.as_ref() == Some(&target)
-                {
-                    self.new_console(sql, Some(name), window, cx);
-                }
             }
             Event::NewWindow => open_workspace(false, cx),
             Event::NewConsole(sql) => self.new_console(sql, None, window, cx),
-            Event::OpenSaved {
-                sql,
-                name,
-                profile_id,
-                database,
-            } => {
-                if self.busy(cx) || !self.may_switch(cx) {
-                    return;
-                }
-                if let Some(conn) = &self.connection
-                    && conn.profile_id == profile_id
-                {
-                    if conn.database == database {
-                        self.new_console(sql, Some(name), window, cx);
-                    } else if let Some(db) = database {
-                        self.pending_saved = Some((db.clone(), sql, name));
-                        self.explorer
-                            .update(cx, |e, cx| e.select_database(db, window, cx));
-                    } else {
-                        self.status =
-                            "Reconnect without a default database to open this query.".into();
-                    }
-                } else {
-                    self.status =
-                        "Connect to the saved query's connection before opening it.".into();
-                    let allowed = !self.busy(cx) && !self.table_dirty(cx);
-                    self.explorer.update(cx, |e, cx| {
-                        e.set_connect_allowed(allowed, cx);
-                        e.manage(window, cx);
-                    });
-                }
-            }
+            Event::SaveConsoleAs => self.save_file(true, window, cx),
+            Event::RenameConsole => self.rename(window, cx),
             Event::OpenTable {
                 database,
                 table,
@@ -160,7 +123,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_saved = None;
         self.connection = conn;
         self.known = true;
         self.tabs.retain(|tab| matches!(tab, Tab::Sql { .. }));

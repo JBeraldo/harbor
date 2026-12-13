@@ -4,6 +4,7 @@ mod appearance;
 mod console;
 mod explorer;
 mod grid;
+mod settings;
 mod tables;
 mod workspace;
 
@@ -73,12 +74,8 @@ pub enum Event {
     Related(TableSpec),
     NewWindow,
     NewConsole(String),
-    OpenSaved {
-        sql: String,
-        profile_id: String,
-        database: Option<String>,
-        name: String,
-    },
+    SaveConsoleAs,
+    RenameConsole,
     DockRight(bool),
     HideExplorer,
     OutputLayout(bool, f32),

@@ -108,6 +108,30 @@ impl Console {
                         cx.listener(|this, _, window, cx| this.request_run(true, window, cx)),
                     ),
             )
+            .child(
+                Button::new("console-more-actions")
+                    .small()
+                    .ghost()
+                    .icon(Icon::new(IconName::Ellipsis))
+                    .tooltip("Console actions")
+                    .accessibility_label("Console actions")
+                    .dropdown_menu({
+                        let owner = cx.weak_entity();
+                        move |menu, _, _| {
+                            let save = owner.clone();
+                            let rename = owner.clone();
+                            menu.item(PopupMenuItem::new("Save As…").on_click(move |_, _, cx| {
+                                let _ = save.update(cx, |_, cx| cx.emit(Event::SaveConsoleAs));
+                            }))
+                            .item(
+                                PopupMenuItem::new("Rename Console…").on_click(move |_, _, cx| {
+                                    let _ =
+                                        rename.update(cx, |_, cx| cx.emit(Event::RenameConsole));
+                                }),
+                            )
+                        }
+                    }),
+            )
             .child(div().flex_1())
             .when(connection.is_some(), |bar| bar.child(select))
             .child(

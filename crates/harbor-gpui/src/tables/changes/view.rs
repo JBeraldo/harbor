@@ -52,19 +52,6 @@ impl TableView {
                 row()
                     .id("change-actions")
                     .overflow_x_scroll()
-                    .when_some(self.spec.sort_column.as_ref(), |v, col| {
-                        v.child(hint(
-                            cx,
-                            format!(
-                                "{col} {}",
-                                if self.spec.sort_descending {
-                                    "↓"
-                                } else {
-                                    "↑"
-                                }
-                            ),
-                        ))
-                    })
                     .when(self.dirty(), |v| {
                         v.child(hint(
                             cx,

@@ -7,6 +7,7 @@ use gpui_kit::{
     },
 };
 mod changes;
+mod completion;
 mod schema;
 mod transfer;
 
@@ -15,6 +16,7 @@ use crate::{
     grid::{Grid, GridEvent},
 };
 use changes::{ChangePanel, Changes, Inspection};
+use completion::FilterCompletions;
 use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, IntoElement, SharedString, Window,
     component::{
@@ -22,6 +24,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         h_flex,
         input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
+        list::ListState,
         v_flex,
     },
     div,
@@ -56,6 +59,7 @@ pub struct TableView {
     spec: TableSpec,
     connection: Connection,
     filter: Entity<InputState>,
+    filter_completions: Entity<ListState<FilterCompletions>>,
     offset: u64,
     cursors: BTreeMap<u64, Arc<PageCursor>>,
     busy: Option<&'static str>,
@@ -90,6 +94,8 @@ impl TableView {
                 .placeholder("WHERE expression")
                 .default_value(spec.filter.clone())
         });
+        let filter_completions =
+            cx.new(|cx| ListState::new(FilterCompletions::new(filter.clone()), window, cx));
         cx.subscribe_in(&filter, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { .. } => this.refresh(window, cx),
             InputEvent::Change => cx.notify(),
@@ -100,6 +106,7 @@ impl TableView {
             spec,
             connection,
             filter,
+            filter_completions,
             offset: 0,
             cursors: BTreeMap::new(),
             busy: None,
@@ -255,12 +262,15 @@ impl TableView {
                 this.offset = offset;
                 this.spec = spec;
                 this.selected.clear();
+                this.filter_completions.update(cx, |list, _| {
+                    list.delegate_mut().set_columns(
+                        meta.columns
+                            .iter()
+                            .map(|column| column.name.clone())
+                            .collect(),
+                    );
+                });
                 this.metadata = Some(meta);
-                cx.emit(Event::Message(format!(
-                    "Loaded {} row(s) from {}",
-                    data.rows.len(),
-                    this.spec.table
-                )));
                 let data = Arc::new(data);
                 this.data = Some(data.clone());
                 let grid = if let Some(grid) = &this.grid {
@@ -275,7 +285,14 @@ impl TableView {
                     .detach();
                     grid
                 };
-                grid.update(cx, |g, cx| g.set_metadata(this.metadata.clone(), cx));
+                grid.update(cx, |g, cx| {
+                    g.set_metadata(this.metadata.clone(), cx);
+                    g.set_sort(
+                        this.spec.sort_column.as_deref(),
+                        this.spec.sort_descending,
+                        cx,
+                    );
+                });
                 this.grid = Some(grid);
             },
         );
@@ -473,6 +490,7 @@ impl TableView {
             .child(
                 div().id("where-input").flex_1().min_w(px(112.)).child(
                     Input::new(&self.filter)
+                        .list(&self.filter_completions)
                         .small()
                         .prefix(Icon::new(IconName::ListFilter).small().text_color(
                             if self.spec.filter.is_empty() {

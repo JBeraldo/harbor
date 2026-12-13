@@ -286,6 +286,17 @@ impl Form {
     }
 }
 
+fn empty_schema_section(cx: &App, title: &'static str, description: &'static str) -> gpui::Div {
+    v_flex()
+        .gap_1()
+        .p_4()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.6))
+        .child(div().font_weight(gpui::FontWeight::MEDIUM).child(title))
+        .child(hint(cx, description))
+}
+
 impl TableView {
     pub(super) fn generate(&self, insert: bool, cx: &mut Context<Self>) {
         if let Some(meta) = &self.metadata {
@@ -331,31 +342,50 @@ impl TableView {
     }
 
     fn form_view(&self, form: &Form, section: Section, cx: &mut Context<Self>) -> gpui::Div {
-        let mut panel = v_flex().gap_2().flex_none().p_2().bg(cx.theme().title_bar);
+        let title = match section {
+            Section::Options => "Change options",
+            Section::Indexes => "New index",
+            Section::ForeignKeys => "New foreign key",
+            Section::Checks => "New check constraint",
+            Section::Columns => "Columns",
+        };
+        let mut panel = v_flex()
+            .gap_3()
+            .flex_none()
+            .w_full()
+            .max_w(px(800.))
+            .p_4()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.6))
+            .bg(cx.theme().foreground.opacity(0.025))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+            .child(hint(cx, "Changes open in the SQL editor for review."));
         for (i, (label, choices, current)) in form.choices.iter().enumerate() {
             panel = panel.child(
-                h_flex()
-                    .gap_1()
-                    .flex_wrap()
-                    .child(hint(cx, *label))
-                    .children(choices.iter().enumerate().map(|(j, choice)| {
-                        Button::new(("schema-choice", i * 16 + j))
-                            .xsmall()
-                            .label(if choice.is_empty() {
-                                "Unchanged"
-                            } else {
-                                *choice
-                            })
-                            .when(*current == j, |b| b.primary())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(form) =
-                                    this.schema.as_mut().and_then(|s| s.form.as_mut())
-                                {
-                                    form.choices[i].2 = j;
-                                    cx.notify();
-                                }
-                            }))
-                    })),
+                v_flex().gap_1().child(hint(cx, *label)).child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .children(choices.iter().enumerate().map(|(j, choice)| {
+                            Button::new(("schema-choice", i * 16 + j))
+                                .xsmall()
+                                .label(if choice.is_empty() {
+                                    "Unchanged"
+                                } else {
+                                    *choice
+                                })
+                                .when(*current == j, |b| b.primary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(form) =
+                                        this.schema.as_mut().and_then(|s| s.form.as_mut())
+                                    {
+                                        form.choices[i].2 = j;
+                                        cx.notify();
+                                    }
+                                }))
+                        })),
+                ),
             );
         }
         for (key, state) in &form.fields {
@@ -363,11 +393,10 @@ impl TableView {
                 continue;
             }
             panel = panel.child(
-                h_flex().gap_2().child(hint(cx, *key).w(px(165.))).child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(state).small().aria_label(*key)),
-                ),
+                v_flex()
+                    .gap_1()
+                    .child(hint(cx, *key))
+                    .child(Input::new(state).small().aria_label(*key)),
             );
         }
         panel.child(
@@ -415,12 +444,15 @@ impl TableView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         row()
+            .py_3()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.5))
             .child(
                 v_flex()
                     .min_w_0()
                     .flex_1()
                     .gap_1()
-                    .child(title)
+                    .child(div().font_weight(gpui::FontWeight::MEDIUM).child(title))
                     .child(hint(cx, summary)),
             )
             .when_some(drop, |v, clause| {
@@ -441,6 +473,9 @@ impl TableView {
     pub(super) fn schema_view(&self, schema: &Schema, cx: &mut Context<Self>) -> gpui::Div {
         let nav = row()
             .id("structure-tabs")
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.6))
             .overflow_x_scroll()
             .children(
                 [
@@ -476,61 +511,174 @@ impl TableView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_3()
-            .gap_2();
+            .p_4()
+            .gap_3();
         let details = schema.details.as_ref();
         if let Some(meta) = &self.metadata {
-            let add = match schema.section {
-                Section::Indexes => Some("Add index"),
-                Section::ForeignKeys => Some("Add foreign key"),
-                Section::Checks => Some("Add check"),
-                _ => None,
+            let (title, description, add) = match schema.section {
+                Section::Columns => ("Columns", format!("{} columns", meta.columns.len()), None),
+                Section::Options => (
+                    "Table options",
+                    "Current settings and table options".into(),
+                    None,
+                ),
+                Section::Indexes => (
+                    "Indexes",
+                    format!("{} indexes", meta.indexes.len()),
+                    Some("Add index"),
+                ),
+                Section::ForeignKeys => (
+                    "Foreign keys",
+                    format!("{} foreign keys", meta.foreign_keys.len()),
+                    Some("Add foreign key"),
+                ),
+                Section::Checks => (
+                    "Checks",
+                    details.map_or_else(
+                        || "Check constraints".into(),
+                        |d| {
+                            if d.checks_error.is_some() {
+                                "Check constraints".into()
+                            } else {
+                                format!("{} check constraints", d.checks.len())
+                            }
+                        },
+                    ),
+                    Some("Add check"),
+                ),
             };
+            let mut heading = h_flex().items_center().gap_3().child(
+                v_flex()
+                    .flex_1()
+                    .gap_1()
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                    .child(hint(cx, description)),
+            );
             if let Some(label) = add
                 && schema.form.is_none()
             {
-                content = content.child(
-                    h_flex().child(btn("schema-add", label).disabled(self.busy()).on_click(
-                        cx.listener(|this, _, w, cx| {
+                heading = heading.child(
+                    btn("schema-add", label)
+                        .primary()
+                        .disabled(self.busy())
+                        .on_click(cx.listener(|this, _, w, cx| {
                             if let Some(schema) = &mut this.schema {
                                 schema.form =
                                     Some(Form::new(schema.section, &this.spec.database, w, cx));
                                 cx.notify();
                             }
-                        }),
-                    )),
+                        })),
                 );
+            }
+            content = content.child(heading);
+            if schema.section == Section::Options {
+                if let Some(d) = details {
+                    let values = [
+                        ("Engine", d.engine.as_deref().unwrap_or("—")),
+                        ("Collation", d.collation.as_deref().unwrap_or("—")),
+                        (
+                            "Next auto-increment",
+                            d.auto_increment.as_deref().unwrap_or("—"),
+                        ),
+                        ("Row format", d.row_format.as_deref().unwrap_or("—")),
+                        (
+                            "Create options",
+                            if d.create_options.is_empty() {
+                                "—"
+                            } else {
+                                &d.create_options
+                            },
+                        ),
+                    ];
+                    content = content.child(
+                        h_flex()
+                            .gap_4()
+                            .flex_wrap()
+                            .p_4()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(cx.theme().border.opacity(0.6))
+                            .children(values.into_iter().map(|(label, value)| {
+                                v_flex()
+                                    .gap_1()
+                                    .min_w(px(140.))
+                                    .child(hint(cx, label))
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .child(value.to_owned()),
+                                    )
+                            })),
+                    );
+                }
             }
             if let Some(form) = &schema.form {
                 content = content.child(self.form_view(form, schema.section, cx));
             }
             match schema.section {
                 Section::Columns => {
-                    for (i, c) in meta.columns.iter().enumerate() {
-                        content = content.child(self.schema_item(
-                            i,
-                            format!("{}   {}", c.name, c.column_type),
-                            format!(
-                                "{} · Default {}   {}",
-                                if c.nullable { "Nullable" } else { "NOT NULL" },
-                                c.default_value.as_deref().unwrap_or("NULL / none"),
-                                c.extra
-                            ),
-                            None,
-                            cx,
-                        ));
+                    let cell = |text: String, width: f32| {
+                        div().w(px(width)).flex_none().min_w_0().child(text)
+                    };
+                    let header = h_flex()
+                        .gap_4()
+                        .px_3()
+                        .py_2()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
+                        .bg(cx.theme().foreground.opacity(0.05))
+                        .child(cell("Name".into(), 220.))
+                        .child(cell("Type".into(), 160.))
+                        .child(cell("Nullable".into(), 100.))
+                        .child(cell("Default".into(), 180.))
+                        .child(cell("Extra".into(), 180.));
+                    let mut table = v_flex().min_w(px(952.)).child(header);
+                    for c in &meta.columns {
+                        table = table.child(
+                            h_flex()
+                                .gap_4()
+                                .px_3()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(cx.theme().border.opacity(0.5))
+                                .child(
+                                    cell(c.name.clone(), 220.)
+                                        .font_weight(gpui::FontWeight::MEDIUM),
+                                )
+                                .child(cell(c.column_type.clone(), 160.))
+                                .child(cell(if c.nullable { "Yes" } else { "No" }.into(), 100.))
+                                .child(cell(
+                                    c.default_value
+                                        .clone()
+                                        .unwrap_or_else(|| "NULL / none".into()),
+                                    180.,
+                                ))
+                                .child(cell(
+                                    if c.extra.is_empty() {
+                                        "—".into()
+                                    } else {
+                                        c.extra.clone()
+                                    },
+                                    180.,
+                                )),
+                        );
                     }
+                    content = content.child(
+                        div()
+                            .id("structure-columns-table")
+                            .w_full()
+                            .overflow_x_scroll()
+                            .child(table),
+                    );
                 }
-                Section::Options => {
-                    if let Some(d) = details {
-                        content=content.child(hint(cx, format!("Current engine {} · Collation {} · Next auto-increment {} · Row format {} · {}",
-                        d.engine.as_deref().unwrap_or("—"),d.collation.as_deref().unwrap_or("—"),d.auto_increment.as_deref().unwrap_or("—"),
-                        d.row_format.as_deref().unwrap_or("—"),d.create_options)));
-                    }
-                }
+                Section::Options => {}
                 Section::Indexes => {
                     if meta.indexes.is_empty() {
-                        content = content.child(hint(cx, "No indexes defined."));
+                        content = content.child(empty_schema_section(
+                            cx,
+                            "No indexes defined",
+                            "Add an index to organize or enforce uniqueness on columns.",
+                        ));
                     }
                     for (i, index) in meta.indexes.iter().enumerate() {
                         let detail = details.and_then(|d| d.index_details.get(&index.name));
@@ -587,7 +735,11 @@ impl TableView {
                 }
                 Section::ForeignKeys => {
                     if meta.foreign_keys.is_empty() {
-                        content = content.child(hint(cx, "No foreign keys defined."));
+                        content = content.child(empty_schema_section(
+                            cx,
+                            "No foreign keys defined",
+                            "Add a foreign key to link columns to another table.",
+                        ));
                     }
                     for (i, fk) in meta.foreign_keys.iter().enumerate() {
                         let rules = details
@@ -616,7 +768,11 @@ impl TableView {
                         if let Some(error) = &d.checks_error {
                             content = content.child(error.clone());
                         } else if d.checks.is_empty() {
-                            content = content.child(hint(cx, "No check constraints defined."));
+                            content = content.child(empty_schema_section(
+                                cx,
+                                "No check constraints defined",
+                                "Add a check to specify a condition for rows in this table.",
+                            ));
                         }
                         for (i, check) in d.checks.iter().enumerate() {
                             let kind = if self.connection.info.engine == DatabaseEngine::MariaDb {

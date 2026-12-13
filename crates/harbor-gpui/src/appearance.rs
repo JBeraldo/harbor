@@ -1,29 +1,88 @@
 use gpui_kit::{
-    App, Hsla, ParentElement, Styled, Window,
+    App, Global, Hsla, ParentElement, Styled, Window,
     component::{Theme, ThemeMode},
     px, rgb,
 };
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Backdrop {
+    Opaque,
+    Subtle,
+    Standard,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub theme: ThemeChoice,
+    pub backdrop: Backdrop,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: if cfg!(target_os = "macos") {
+                ThemeChoice::System
+            } else {
+                ThemeChoice::Dark
+            },
+            backdrop: Backdrop::Standard,
+        }
+    }
+}
+impl Global for Settings {}
+
+pub fn settings(cx: &App) -> Settings {
+    *cx.global::<Settings>()
+}
+
+pub fn set(settings: Settings, window: &Window, cx: &mut App) -> Result<(), String> {
+    let dir = crate::config_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let data = serde_json::to_vec(&settings).map_err(|e| e.to_string())?;
+    harbor_core::storage::write_atomic(&dir, &dir.join("appearance.json"), &data)?;
+    cx.set_global(settings);
+    apply(mode(settings.theme, window.appearance().into()), cx);
+    cx.refresh_windows();
+    Ok(())
+}
+
+fn mode(choice: ThemeChoice, system: ThemeMode) -> ThemeMode {
+    match choice {
+        ThemeChoice::System => system,
+        ThemeChoice::Light => ThemeMode::Light,
+        ThemeChoice::Dark => ThemeMode::Dark,
+    }
+}
 
 pub fn init(cx: &mut App) {
-    let mode = if cfg!(target_os = "macos") {
-        cx.window_appearance().into()
-    } else {
-        ThemeMode::Dark
-    };
-    apply(mode, cx);
+    let settings = std::fs::read(crate::config_dir().join("appearance.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Settings>(&data).ok())
+        .unwrap_or_default();
+    cx.set_global(settings);
+    apply(mode(settings.theme, cx.window_appearance().into()), cx);
 }
 
 pub fn observe(window: &Window) {
-    if cfg!(target_os = "macos") {
-        window
-            .observe_window_appearance(|window, cx| {
-                let mode = window.appearance().into();
-                if Theme::global(cx).mode != mode {
-                    apply(mode, cx);
-                }
-            })
-            .detach();
-    }
+    window
+        .observe_window_appearance(|window, cx| {
+            let mode = mode(settings(cx).theme, window.appearance().into());
+            if Theme::global(cx).mode != mode {
+                apply(mode, cx);
+            }
+        })
+        .detach();
 }
 
 fn apply(mode: ThemeMode, cx: &mut App) {
@@ -86,8 +145,12 @@ fn apply(mode: ThemeMode, cx: &mut App) {
 pub fn backdrop(cx: &App) -> gpui::Background {
     let theme = Theme::global(cx);
     let tint = theme.sidebar;
-    let opacity = if !cfg!(any(target_os = "macos", target_os = "linux")) {
+    let opacity = if !cfg!(any(target_os = "macos", target_os = "linux"))
+        || settings(cx).backdrop == Backdrop::Opaque
+    {
         1.
+    } else if settings(cx).backdrop == Backdrop::Subtle {
+        0.88
     } else if theme.is_dark() {
         0.61
     } else {

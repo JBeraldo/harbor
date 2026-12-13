@@ -15,7 +15,6 @@ use gpui_kit::{
 use harbor_core::{
     database::{QueryBatch, QueryResults},
     query::history::QueryHistoryStore,
-    saved_queries::{self, Operation, SavedQuery},
     transfer::export_query_result,
 };
 pub use inspector::{CloseInspector, EditInspector, Inspector};
@@ -53,7 +52,6 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Panel {
     History,
-    Saved,
 }
 
 #[derive(Default)]
@@ -99,10 +97,8 @@ pub struct Console {
     library_busy: bool,
     pub(crate) panel: Option<Panel>,
     search: Entity<InputState>,
-    save_name: Entity<InputState>,
     history_store: QueryHistoryStore,
     history: Vec<String>,
-    saved: Vec<SavedQuery>,
     warning: Option<String>,
 }
 
@@ -128,11 +124,8 @@ impl Console {
             state
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search SQL…"));
-        let save_name = cx.new(|cx| InputState::new(window, cx).placeholder("Query name"));
-        for input in [&search, &save_name] {
-            cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
-                .detach();
-        }
+        cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Focus | InputEvent::Change) {
                 this.welcome = false;
@@ -164,10 +157,8 @@ impl Console {
             library_busy: false,
             panel: None,
             search,
-            save_name,
             history_store: Self::history_store(),
             history: Vec::new(),
-            saved: Vec::new(),
             warning: None,
         };
         this.set_connection(connection, window, cx);

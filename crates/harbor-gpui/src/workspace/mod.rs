@@ -25,13 +25,23 @@ gpui_kit::actions!(
         NewConsole,
         CloseTab,
         CloseWindow,
-        NewWindow
+        NewWindow,
+        OpenSettings
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
     crate::console::bind_keys(cx);
     cx.bind_keys([
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-,"
+            } else {
+                "ctrl-,"
+            },
+            OpenSettings,
+            None,
+        ),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-o"
@@ -106,7 +116,7 @@ pub fn set_macos_menus(cx: &mut App) {
         component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
     };
 
-    gpui_kit::actions!(harbor, [Quit, ShowSavedQueries, ShowQueryHistory]);
+    gpui_kit::actions!(harbor, [Quit, ShowQueryHistory]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
     cx.on_action(|_: &NewConsole, cx| {
@@ -126,6 +136,9 @@ pub fn set_macos_menus(cx: &mut App) {
         });
     });
     cx.on_action(|_: &NewWindow, cx| open_workspace(false, cx));
+    cx.on_action(|_: &OpenSettings, cx| {
+        with_active_workspace(cx, |_, window, cx| crate::settings::open(window, cx));
+    });
     cx.on_action(|_: &CloseTab, cx| {
         with_active_workspace(cx, |workspace, window, cx| {
             workspace.request_close(Some(workspace.active.clone()), window, cx);
@@ -136,11 +149,6 @@ pub fn set_macos_menus(cx: &mut App) {
             workspace.request_close(None, window, cx)
         });
     });
-    cx.on_action(|_: &ShowSavedQueries, cx| {
-        with_active_workspace(cx, |workspace, window, cx| {
-            workspace.open_library(Panel::Saved, window, cx);
-        });
-    });
     cx.on_action(|_: &ShowQueryHistory, cx| {
         with_active_workspace(cx, |workspace, window, cx| {
             workspace.open_library(Panel::History, window, cx);
@@ -148,6 +156,8 @@ pub fn set_macos_menus(cx: &mut App) {
     });
     cx.set_menus([
         Menu::new("Harbor").items([
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             MenuItem::action("Quit Harbor", Quit),
@@ -160,7 +170,6 @@ pub fn set_macos_menus(cx: &mut App) {
             MenuItem::action("Save", SaveSql),
             MenuItem::action("Save As…", SaveAs),
             MenuItem::separator(),
-            MenuItem::action("Saved Queries", ShowSavedQueries),
             MenuItem::action("Query History", ShowQueryHistory),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab),
@@ -252,7 +261,6 @@ pub struct Workspace {
     recover: bool,
     session_path: Option<PathBuf>,
     pending: Option<Session>,
-    pending_saved: Option<(String, String, String)>,
     file_busy: bool,
     prompting: bool,
     renaming: Option<Entity<InputState>>,
@@ -307,7 +315,6 @@ impl Workspace {
             recover: restored.as_ref().is_some_and(|s| s.recover),
             session_path: path,
             pending: None,
-            pending_saved: None,
             file_busy: false,
             prompting: false,
             renaming: None,

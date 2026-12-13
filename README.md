@@ -17,9 +17,17 @@ directly to the server.
 | --- | --- |
 | Database explorer | Browse tables and inspect columns, indexes, and foreign keys. |
 | SQL console | Write SQL offline, complete table names, format a selection, and inspect execution plans with **Explain**. |
-| Query library | Save frequently used queries and revisit query history. |
+| SQL files and history | Save and open SQL files, and revisit query history. |
 | Data grid | Filter, sort, and page through rows. Inspect JSON values and stage edits. |
 | CSV transfer | Import rows into a table or export table data and query results. |
+
+Use **Save SQL** or the Save shortcut to save the active console to a file;
+**Open SQL file** opens it again. Query history remains available separately.
+
+Queries saved with older versions remain in `saved-queries.json` in Harbor’s
+configuration directory (`~/.config/com.example.harbor` on Linux). They are
+not converted automatically; copy each entry’s `query` text into an SQL file
+if you want to keep using it in Harbor.
 
 ## Run from source
 
@@ -45,7 +53,10 @@ cargo run --locked
 ```
 
 For an optimized build, run `cargo build --release --locked`. The executable
-is `target/release/harbor-gpui`.
+is `target/release/harbor-gpui`; release builds strip symbols. The `fast`
+profile uses the same optimizations without stripping symbols. Build it with
+`cargo build --profile fast --locked`; its executable is
+`target/fast/harbor-gpui`.
 
 ## Try your first query
 

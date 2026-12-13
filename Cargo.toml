@@ -1,3 +1,10 @@
 [workspace]
 members = ["crates/harbor-core", "crates/harbor-gpui"]
 resolver = "2"
+
+[profile.release]
+strip = "symbols"
+
+[profile.fast]
+inherits = "release"
+strip = "none"

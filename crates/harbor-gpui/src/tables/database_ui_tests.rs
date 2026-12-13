@@ -260,6 +260,35 @@ async fn inline_edits_and_inserts(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 #[ignore = "requires a disposable MYSQL_TEST_URL"]
+async fn enter_applies_where_filter(cx: &mut TestAppContext) {
+    let (handle, view, options, table) = open_table(cx, false).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("where-input").click("input-state", cx);
+        window.input("id = 2", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+        let view = view.read(cx);
+        !view.busy() && (view.spec.filter == "id = 2" || !view.error.is_empty())
+    })
+    .await;
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.error.is_empty(), "{}", view.error);
+        assert_eq!(view.spec.filter, "id = 2");
+        assert!(view.data.as_ref().unwrap().rows.is_empty());
+    });
+    mysql::Conn::new(options)
+        .unwrap()
+        .query_drop(format!("DROP TABLE `{table}`"))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "requires a disposable MYSQL_TEST_URL"]
 async fn filters_and_menus_restore_the_grid_after_cancelling_an_insert(cx: &mut TestAppContext) {
     let (handle, view, options, table) = open_table(cx, false).await;
     for (input, button, count) in [

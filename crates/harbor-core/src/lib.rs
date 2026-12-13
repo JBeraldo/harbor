@@ -3,7 +3,6 @@ pub mod database;
 pub mod error;
 pub mod profiles;
 pub mod query;
-pub mod saved_queries;
 pub mod session;
 mod sql;
 pub mod storage;

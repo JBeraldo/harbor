@@ -22,11 +22,23 @@ impl TableDelegate for Rows {
     ) -> impl IntoElement {
         let c = self.columns[col];
         let owner = self.owner.clone();
-        div()
+        h_flex()
             .id(("column", c))
+            .h_full()
             .w_full()
-            .truncate()
-            .child(self.data.columns[c].clone())
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(self.data.columns[c].clone()),
+            )
+            .when_some(
+                self.sort.filter(|(column, _)| *column == c),
+                |header, (_, descending)| header.child(if descending { "↓" } else { "↑" }),
+            )
             .when(self.editable, |d| {
                 d.cursor_pointer().on_click(move |_, _, cx| {
                     let _ = owner.update(cx, |grid, cx| {
