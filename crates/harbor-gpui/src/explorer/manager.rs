@@ -1,0 +1,901 @@
+use super::*;
+use gpui_kit::component::input::{Textarea, TextareaState};
+use harbor_core::profiles::{ConnectionProfile, TlsMode};
+use std::collections::BTreeMap;
+
+const NAME: &str = "Connection name";
+const HOST: &str = "Host";
+const PORT: &str = "Port";
+const USER: &str = "Username";
+const DATABASE: &str = "Default database";
+const CA: &str = "CA certificate path";
+const PASSWORD: &str = "Password";
+const QUERY: &str = "Query timeout (seconds)";
+const TIMEOUT: &str = "Connection timeout (seconds)";
+const WRITE: &str = "Write timeout (seconds)";
+const SOCKET: &str = "Unix socket path";
+const CERT: &str = "Client certificate path";
+const KEY: &str = "Client private key path";
+const KEEPALIVE: &str = "TCP keepalive (seconds)";
+const DEV_PASSWORDS: bool = cfg!(all(debug_assertions, target_os = "macos"));
+
+#[derive(PartialEq)]
+struct Fields {
+    text: BTreeMap<&'static str, String>,
+    init_sql: String,
+    tls: bool,
+    compression: bool,
+    save_pass: bool,
+}
+
+fn optional(value: Option<impl ToString>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_default()
+}
+
+impl Fields {
+    fn from_profile(profile: Option<&ConnectionProfile>) -> Self {
+        let mut text = BTreeMap::from([
+            (NAME, String::new()),
+            (HOST, "127.0.0.1".into()),
+            (PORT, "3306".into()),
+            (USER, "root".into()),
+            (DATABASE, String::new()),
+            (CA, String::new()),
+            (PASSWORD, String::new()),
+            (QUERY, "30".into()),
+            (TIMEOUT, "8".into()),
+            (WRITE, String::new()),
+            (SOCKET, String::new()),
+            (CERT, String::new()),
+            (KEY, String::new()),
+            (KEEPALIVE, String::new()),
+        ]);
+        if let Some(p) = profile {
+            text.extend([
+                (NAME, p.name.clone()),
+                (HOST, p.host.clone()),
+                (PORT, p.port.to_string()),
+                (USER, p.username.clone()),
+                (DATABASE, p.database.clone()),
+                (CA, p.tls_ca_path.clone()),
+                (QUERY, p.query_timeout_seconds.to_string()),
+                (TIMEOUT, p.connect_timeout_seconds.to_string()),
+                (WRITE, optional(p.write_timeout_seconds)),
+                (SOCKET, p.socket_path.clone()),
+                (CERT, p.tls_client_cert_path.clone()),
+                (KEY, p.tls_client_key_path.clone()),
+                (KEEPALIVE, optional(p.tcp_keepalive_seconds)),
+            ]);
+        }
+        Self {
+            text,
+            init_sql: profile.map_or(String::new(), |p| p.init_sql.clone()),
+            tls: profile.is_none_or(|p| p.tls_mode == TlsMode::Required),
+            compression: profile.is_some_and(|p| p.compression),
+            save_pass: false,
+        }
+    }
+
+    fn validate(
+        &self,
+        id: &str,
+        has_pass: bool,
+    ) -> Result<ConnectionProfile, (&'static str, String)> {
+        let val = |label| self.text[label].trim().to_owned();
+        for (key, message) in [
+            (NAME, "Enter a connection name."),
+            (HOST, "Enter a host name or IP address."),
+            (USER, "Enter a username."),
+        ] {
+            if val(key).is_empty() {
+                return Err((key, message.into()));
+            }
+        }
+        let port = val(PORT)
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| (PORT, "Enter a port from 1 to 65535.".to_string()))?;
+        let seconds = |key| {
+            val(key)
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (1..=3600).contains(n))
+                .ok_or_else(|| (key, "Enter a value from 1 to 3600 seconds.".to_string()))
+        };
+        let optional_seconds = |key| (!val(key).is_empty()).then(|| seconds(key)).transpose();
+        if val(CERT).is_empty() != val(KEY).is_empty() {
+            return Err((
+                if val(CERT).is_empty() { CERT } else { KEY },
+                "Both client certificate and private key are required.".into(),
+            ));
+        }
+        if self.save_pass && !has_pass && self.text[PASSWORD].is_empty() {
+            return Err((PASSWORD, "Enter a password to save it.".into()));
+        }
+        let profile = ConnectionProfile {
+            id: id.to_owned(),
+            name: val(NAME),
+            host: val(HOST),
+            port,
+            username: val(USER),
+            database: val(DATABASE),
+            tls_mode: if self.tls {
+                TlsMode::Required
+            } else {
+                TlsMode::DisabledLocal
+            },
+            tls_ca_path: if self.tls { val(CA) } else { String::new() },
+            query_timeout_seconds: seconds(QUERY)?,
+            connect_timeout_seconds: seconds(TIMEOUT)?,
+            write_timeout_seconds: optional_seconds(WRITE)?,
+            socket_path: val(SOCKET),
+            tls_client_cert_path: val(CERT),
+            tls_client_key_path: val(KEY),
+            compression: self.compression,
+            tcp_keepalive_seconds: optional_seconds(KEEPALIVE)?.map(|v| v as u32),
+            init_sql: self.init_sql.trim().into(),
+            password_valid: false,
+        };
+        profile.validate_connection_settings().map_err(|msg| {
+            (
+                if msg.contains("certificate") {
+                    CERT
+                } else {
+                    HOST
+                },
+                msg,
+            )
+        })?;
+        Ok(profile)
+    }
+}
+
+#[derive(Clone)]
+enum Action {
+    Close,
+    New,
+    Select(usize),
+    Delete,
+}
+
+pub(super) struct Manager {
+    store: ProfileStore,
+    owner: WeakEntity<Explorer>,
+    profiles: Vec<ConnectionProfile>,
+    id: String,
+    inputs: BTreeMap<&'static str, Entity<InputState>>,
+    init: Entity<TextareaState>,
+    baseline: Fields,
+    tls: bool,
+    compression: bool,
+    save_pass: bool,
+    saved_pass: bool,
+    advanced: bool,
+    busy: bool,
+    checking: bool,
+    status: String,
+    failed: bool,
+    invalid: Option<&'static str>,
+    pending: Option<Action>,
+    generation: u64,
+}
+
+impl Manager {
+    pub(super) fn new(
+        store: ProfileStore,
+        owner: WeakEntity<Explorer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        if let Some(explorer) = owner.upgrade() {
+            cx.observe(&explorer, |_, _, cx| cx.notify()).detach();
+        }
+        let baseline = Fields::from_profile(None);
+        let inputs = baseline
+            .text
+            .iter()
+            .map(|(&key, val)| {
+                (
+                    key,
+                    cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .default_value(val.clone())
+                            .masked(key == PASSWORD)
+                    }),
+                )
+            })
+            .collect();
+        let init = cx.new(|cx| TextareaState::new(window, cx).rows(3));
+        let loading = store.clone();
+        let task = cx.background_spawn(async move { loading.list() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(profiles) => {
+                        this.profiles = profiles;
+                        this.select(Some(0), window, cx)
+                    }
+                    Err(error) => this.fail(error, cx),
+                }
+            });
+        })
+        .detach();
+        Self {
+            store,
+            owner,
+            profiles: vec![],
+            inputs,
+            init,
+            baseline,
+            id: uuid::Uuid::new_v4().to_string(),
+            tls: true,
+            compression: false,
+            save_pass: false,
+            saved_pass: false,
+            advanced: false,
+            busy: true,
+            checking: false,
+            status: "Loading profiles…".into(),
+            failed: false,
+            invalid: None,
+            pending: None,
+            generation: 0,
+        }
+    }
+
+    fn fields(&self, cx: &App) -> Fields {
+        Fields {
+            text: self
+                .inputs
+                .iter()
+                .map(|(&key, input)| (key, input.read(cx).value().to_string()))
+                .collect(),
+            init_sql: self.init.read(cx).value().to_string(),
+            tls: self.tls,
+            compression: self.compression,
+            save_pass: self.save_pass,
+        }
+    }
+
+    fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        self.failed = true;
+        self.status = message;
+        cx.notify();
+    }
+
+    fn select(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let profile = index.and_then(|i| self.profiles.get(i));
+        self.id = profile.map_or_else(|| uuid::Uuid::new_v4().to_string(), |p| p.id.clone());
+        self.baseline = Fields::from_profile(profile);
+        self.save_pass = false;
+        self.saved_pass = false;
+        self.compression = self.baseline.compression;
+        self.tls = self.baseline.tls;
+        self.invalid = None;
+        self.status.clear();
+        self.failed = false;
+        self.generation += 1;
+        for (&k, value) in &self.baseline.text {
+            self.inputs[&k].update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+        }
+        self.init.update(cx, |input, cx| {
+            input.set_value(self.baseline.init_sql.clone(), window, cx)
+        });
+        self.checking = profile.is_some();
+        if self.checking {
+            let token = self.generation;
+            let store = self.store.clone();
+            let id = self.id.clone();
+            let task = cx.background_spawn(async move { store.has_password(&id) });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if token != this.generation {
+                        return;
+                    }
+                    this.checking = false;
+                    match result {
+                        Ok(saved) => this.saved_pass = saved,
+                        Err(err) => this.fail(
+                            format!(
+                                "Password storage unavailable. You can still type a password. {err}"
+                            ),
+                            cx,
+                        ),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request(Action::Close, window, cx)
+    }
+
+    fn request(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if let Action::Select(index) = action
+            && self.profiles[index].id == self.id
+        {
+            return;
+        }
+        if matches!(action, Action::Delete) || self.fields(cx) != self.baseline {
+            self.pending = Some(action);
+            cx.notify();
+        } else {
+            self.act(action, window, cx)
+        }
+    }
+
+    fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending = None;
+        match action {
+            Action::Close => window.close_dialog(cx),
+            Action::New => self.select(None, window, cx),
+            Action::Select(i) => self.select(Some(i), window, cx),
+            Action::Delete => self.remove(true, window, cx),
+        }
+    }
+
+    fn remove(&mut self, profile: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let store = self.store.clone();
+        let id = self.id.clone();
+        self.busy = true;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            if profile {
+                store.delete_profile(&id).map(Some)
+            } else {
+                store.forget_password(&id).map(|()| None)
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update_in(cx, |this, w, cx| {
+                this.busy = false;
+                this.failed = false;
+                match outcome {
+                    Ok(Some(profiles)) => {
+                        this.profiles = profiles;
+                        this.select(Some(0), w, cx);
+                        this.status = "Connection profile deleted.".into()
+                    }
+                    Ok(None) => {
+                        this.save_pass = false;
+                        this.saved_pass = false;
+                        this.baseline.save_pass = false;
+                        this.status = "Saved password removed.".into()
+                    }
+                    Err(error) => this.fail(error, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn can_connect(&self, cx: &App) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|explorer| explorer.read(cx).connect_allowed)
+    }
+
+    fn submit(&mut self, login: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.checking {
+            return;
+        }
+        if login && !self.can_connect(cx) {
+            return self.fail("Wait for current operations to finish and apply or discard staged table changes before connecting.".into(), cx);
+        }
+        let fields = self.fields(cx);
+        self.pending = None;
+        self.invalid = None;
+        let profile = match fields.validate(&self.id, self.saved_pass) {
+            Ok(profile) => profile,
+            Err((key, message)) => {
+                self.invalid = Some(key);
+                if matches!(
+                    key,
+                    QUERY | TIMEOUT | WRITE | SOCKET | CERT | KEY | KEEPALIVE
+                ) {
+                    self.advanced = true;
+                }
+                let input = self.inputs[key].clone();
+                window.on_next_frame(move |w, cx| input.update(cx, |input, cx| input.focus(w, cx)));
+                return self.fail(message, cx);
+            }
+        };
+        let same = self
+            .profiles
+            .iter()
+            .find(|p| p.id == profile.id)
+            .is_some_and(|p| {
+                p.host == profile.host
+                    && p.username == profile.username
+                    && p.port == profile.port
+                    && p.socket_path == profile.socket_path
+            });
+        let use_saved = same && self.saved_pass;
+        let password = fields.text[PASSWORD].clone();
+        let stored = fields.save_pass && !password.is_empty();
+        let store = self.store.clone();
+        self.status = if login {
+            format!("Connecting to {}…", profile.name)
+        } else {
+            "Saving connection profile…".into()
+        };
+        self.failed = false;
+        self.busy = true;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let id = profile.id.clone();
+            let updated = store.save_profile(
+                profile,
+                (!password.is_empty()).then(|| password.clone()),
+                fields.save_pass,
+            )?;
+            let connected = login.then(|| {
+                connect(
+                    &store,
+                    id,
+                    (!password.is_empty() || !use_saved).then_some(password),
+                )
+            });
+            Ok::<_, String>((updated, connected))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update_in(cx, |this, w, cx| {
+                this.busy = false;
+                let (profiles, result) = match outcome {
+                    Ok(pair) => pair,
+                    Err(e) => return this.fail(e, cx),
+                };
+                this.profiles = profiles;
+                this.saved_pass = stored || use_saved;
+                if stored {
+                    this.inputs[PASSWORD].update(cx, |p, cx| p.set_value("", w, cx))
+                }
+                this.baseline = this.fields(cx);
+                this.status = "Connection profile saved.".into();
+                if let Some(result) = result {
+                    match result {
+                        Ok(connection) => {
+                            if this
+                                .owner
+                                .update(cx, |owner, cx| owner.connected(connection, cx))
+                                .is_ok()
+                            {
+                                w.close_dialog(cx);
+                            }
+                        }
+                        Err(error) => this.fail(format!("Could not connect. {error}"), cx),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Manager {
+    fn field(&self, cx: &App, key: &'static str) -> Div {
+        v_flex()
+            .flex_none()
+            .min_w_0()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if self.invalid == Some(key) {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(key),
+            )
+            .child(
+                Input::new(&self.inputs[key])
+                    .aria_label(key)
+                    .disabled(self.busy),
+            )
+    }
+
+    fn switch(
+        &self,
+        label: &'static str,
+        field: fn(&mut Self) -> &mut bool,
+        value: bool,
+        cx: &Context<Self>,
+    ) -> Checkbox {
+        Checkbox::new(label)
+            .checked(value)
+            .label(label)
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                *field(this) = *checked;
+                cx.notify();
+            }))
+    }
+
+    fn form(&self, cx: &Context<Self>) -> impl IntoElement {
+        let pair = |a, b| {
+            h_flex()
+                .gap_3()
+                .child(self.field(cx, a).flex_1())
+                .child(self.field(cx, b).flex_1())
+        };
+        v_flex()
+            .id("profile-form")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap_3()
+            .px_4()
+            .py_1()
+            .child(self.field(cx, NAME))
+            .child(pair(HOST, PORT))
+            .child(pair(USER, DATABASE))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().text_xs().child("Connection security"))
+                    .child(self.switch("Verified TLS", |s| &mut s.tls, self.tls, cx))
+                    .when(!self.tls, |r| {
+                        r.child(
+                            div()
+                                .text_color(cx.theme().warning)
+                                .child("Unencrypted (localhost only)"),
+                        )
+                    }),
+            )
+            .when(self.tls, |r| r.child(self.field(cx, CA)))
+            .child(self.field(cx, PASSWORD))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(self.switch(
+                        "Save typed password",
+                        |s| &mut s.save_pass,
+                        self.save_pass,
+                        cx,
+                    ))
+                    .when(self.saved_pass, |r| {
+                        r.child("Password saved").child(
+                            Button::new("forget")
+                                .small()
+                                .ghost()
+                                .label("Forget")
+                                .disabled(self.busy || self.checking)
+                                .on_click(cx.listener(|s, _, w, cx| s.remove(false, w, cx))),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if DEV_PASSWORDS {
+                        cx.theme().warning
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(if DEV_PASSWORDS {
+                        "Development build. Saved passwords are stored unencrypted in a local file."
+                    } else {
+                        "Saved passwords use your system keyring."
+                    }),
+            )
+            .child(
+                Button::new("advanced")
+                    .small()
+                    .ghost()
+                    .icon(chevron(self.advanced))
+                    .label("Advanced connection options")
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.advanced = !s.advanced;
+                        cx.notify();
+                    })),
+            )
+            .when(self.advanced, |r| {
+                r.child(pair(QUERY, TIMEOUT))
+                    .child(pair(WRITE, KEEPALIVE))
+                    .child(self.field(cx, SOCKET))
+                    .child(
+                        div()
+                            .text_xs()
+                            .child("A Unix socket uses a local connection without TCP or TLS."),
+                    )
+                    .child(self.field(cx, CERT))
+                    .child(self.field(cx, KEY))
+                    .child(self.switch(
+                        "Enable protocol compression",
+                        |s| &mut s.compression,
+                        self.compression,
+                        cx,
+                    ))
+                    .child("Session initialization SQL")
+                    .child(
+                        Textarea::new(&self.init)
+                            .aria_label("Session initialization SQL")
+                            .disabled(self.busy),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .child("Runs when each database session opens."),
+                    )
+            })
+    }
+}
+
+impl Render for Manager {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let saved = self.profiles.iter().any(|p| p.id == self.id);
+        let profiles = v_flex()
+            .w(px(222.))
+            .h_full()
+            .p_2()
+            .gap_2()
+            .rounded(px(14.))
+            .bg(cx.theme().sidebar)
+            .child(crate::appearance::section("Saved connections", cx))
+            .child(
+                v_flex()
+                    .id("profile-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .when(self.profiles.is_empty(), |r| {
+                        r.child(
+                            v_flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .flex_1()
+                                .text_color(cx.theme().muted_foreground)
+                                .text_xs()
+                                .child(icon(gpui::assets::IconName::Server).with_size(px(26.)))
+                                .child("No saved connections"),
+                        )
+                    })
+                    .children(self.profiles.iter().enumerate().map(|(i, p)| {
+                        v_flex()
+                            .id(("profile", i))
+                            .px_2()
+                            .py_2()
+                            .flex_shrink_0()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .when(p.id == self.id, |s| s.bg(cx.theme().list_active))
+                            .child(div().truncate().child(p.name.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{}@{}:{}", p.username, p.host, p.port)),
+                            )
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.request(Action::Select(i), w, cx)
+                            }))
+                    })),
+            )
+            .child(
+                Button::new("new-profile")
+                    .label("New connection")
+                    .icon(icon(gpui::assets::IconName::Plus))
+                    .rounded(px(16.))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, w, cx| this.request(Action::New, w, cx))),
+            );
+        let confirming = self.pending.is_some();
+        let deleting = matches!(self.pending, Some(Action::Delete));
+        v_flex()
+            .gap_3()
+            .text_size(px(13.))
+            .child(
+                h_flex()
+                    .items_start()
+                    .h((w.viewport_size().height - px(265.))
+                        .min(px(492.))
+                        .max(px(230.)))
+                    .child(profiles)
+                    .child(self.form(cx)),
+            )
+            .when(!self.status.is_empty(), |r| {
+                r.child(
+                    div()
+                        .text_color(if self.failed {
+                            cx.theme().danger
+                        } else {
+                            cx.theme().link
+                        })
+                        .child(self.status.clone()),
+                )
+            })
+            .when(confirming, |r| {
+                r.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(if deleting {
+                            "Delete this profile and its saved password?"
+                        } else {
+                            "Discard unsaved connection changes?"
+                        }))
+                        .child(
+                            Button::new("keep")
+                                .rounded(px(16.))
+                                .px_4()
+                                .label(if deleting { "Cancel" } else { "Keep editing" })
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.pending = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("confirm")
+                                .rounded(px(16.))
+                                .px_4()
+                                .danger()
+                                .label(if deleting { "Delete" } else { "Discard" })
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    if let Some(action) = s.pending.take() {
+                                        s.act(action, w, cx)
+                                    }
+                                })),
+                        ),
+                )
+            })
+            .when(!confirming, |r| {
+                r.child(
+                    h_flex()
+                        .gap_2()
+                        .when(saved, |r| {
+                            r.child(
+                                Button::new("delete")
+                                    .rounded(px(16.))
+                                    .px_4()
+                                    .danger()
+                                    .label("Delete")
+                                    .disabled(self.busy)
+                                    .on_click(
+                                        cx.listener(|s, _, w, cx| s.request(Action::Delete, w, cx)),
+                                    ),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("cancel")
+                                .rounded(px(16.))
+                                .px_4()
+                                .ghost()
+                                .label("Cancel")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|s, _, w, cx| s.request_close(w, cx))),
+                        )
+                        .child(
+                            Button::new("save")
+                                .rounded(px(16.))
+                                .px_4()
+                                .label("Save profile")
+                                .disabled(self.busy || self.checking)
+                                .on_click(cx.listener(|s, _, w, cx| s.submit(false, w, cx))),
+                        )
+                        .child(
+                            Button::new("connect")
+                                .rounded(px(16.))
+                                .px_4()
+                                .primary()
+                                .label("Connect")
+                                .disabled(self.busy || self.checking || !self.can_connect(cx))
+                                .on_click(cx.listener(|s, _, w, cx| s.submit(true, w, cx))),
+                        ),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Fields {
+        let mut form = Fields::from_profile(None);
+        form.text.insert(NAME, "Example".into());
+        form
+    }
+    #[gpui_kit::test]
+    async fn manager_allows_profile_editing_when_connect_is_temporarily_blocked(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::{
+            base::Root,
+            test::{TestAppContextExt, TestWindowExt},
+        };
+        use std::time::Duration;
+        cx.update(crate::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let mut explorer = None;
+        let handle = cx.add_window(|window, cx| {
+            let entity = cx.new(|cx| Explorer::new(window, cx));
+            entity.update(cx, |explorer, cx| {
+                explorer.store = ProfileStore::new(path.clone());
+                explorer.skip_startup();
+                explorer.set_connect_allowed(false, cx);
+            });
+            explorer = Some(entity.clone());
+            Root::new(entity, window, cx)
+        });
+        let explorer = explorer.unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            explorer.update(cx, |explorer, cx| explorer.manage(window, cx));
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
+            window
+                .try_find("save")
+                .is_some_and(|element| element.disabled() != Some(true))
+        })
+        .await;
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert_eq!(window.find("connect").disabled(), Some(true));
+            explorer.update(cx, |explorer, cx| explorer.set_connect_allowed(true, cx));
+            window.render_frame(cx);
+            assert_ne!(window.find("connect").disabled(), Some(true));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn advanced_values_round_trip() {
+        let mut form = fixture();
+        form.text.insert(KEEPALIVE, "120".into());
+        form.text.insert(WRITE, "15".into());
+        form.init_sql = "SET time_zone = '+00:00'".into();
+        form.compression = true;
+        let profile = form.validate("abc", false).unwrap();
+        assert!(Fields::from_profile(Some(&profile)) == form);
+    }
+    #[test]
+    fn validation_links_errors_to_fields() {
+        for (field, text) in [
+            (PORT, "65536"),
+            (USER, " "),
+            (QUERY, "0"),
+            (TIMEOUT, "1.2"),
+            (WRITE, "3601"),
+            (KEEPALIVE, "0"),
+        ] {
+            let mut form = fixture();
+            form.text.insert(field, text.into());
+            assert_eq!(form.validate("abc", false).unwrap_err().0, field);
+        }
+    }
+    #[test]
+    fn never_moves_a_password_or_tls_settings_into_profile_text() {
+        let mut form = fixture();
+        form.text.insert(PASSWORD, "secret".into());
+        form.tls = false;
+        form.text.insert(HOST, "db.example".into());
+        assert_eq!(form.validate("abc", false).unwrap_err().0, HOST);
+        form.tls = true;
+        let p = form.validate("abc", false).unwrap();
+        assert!(Fields::from_profile(Some(&p)).text[PASSWORD].is_empty());
+    }
+}

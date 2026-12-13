@@ -1,0 +1,85 @@
+# Harbor
+
+[![CI](https://github.com/JBeraldo/harbor/actions/workflows/ci.yml/badge.svg)](https://github.com/JBeraldo/harbor/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-GPLv3-blue)](LICENSE)
+
+Harbor is a native desktop client for **MySQL and MariaDB**, written in Rust
+with GPUI. Explore a schema, run SQL, and edit rows in one workspace.
+
+When you edit a table in the grid, Harbor stages your inserts, updates, and
+deletes. Open **Review changes** to check the pending edits before applying
+them, or choose **Discard** to start over. SQL you run in the console goes
+directly to the server.
+
+## What you can do
+
+| Workspace | Features |
+| --- | --- |
+| Database explorer | Browse tables and inspect columns, indexes, and foreign keys. |
+| SQL console | Write SQL offline, complete table names, format a selection, and inspect execution plans with **Explain**. |
+| Query library | Save frequently used queries and revisit query history. |
+| Data grid | Filter, sort, and page through rows. Inspect JSON values and stage edits. |
+| CSV transfer | Import rows into a table or export table data and query results. |
+
+## Run from source
+
+Install [Rust and Cargo](https://rustup.rs/) using stable Rust 1.95 or later.
+On macOS, install the Xcode Command Line Tools.
+
+```sh
+git clone https://github.com/JBeraldo/harbor.git
+cd harbor
+cargo run --locked
+```
+
+For an optimized build, run `cargo build --release --locked`. The executable
+is `target/release/harbor-gpui`.
+
+## Try your first query
+
+Open **Connection Manager**, create a profile for your server, and connect.
+Harbor stores profiles locally and can save passwords in the system keyring.
+
+Open a SQL console, paste the following query, and select **Run**. It works
+without a sample database.
+
+```sql
+SELECT VERSION() AS server_version,
+       CURRENT_USER() AS account,
+       DATABASE() AS current_database;
+```
+
+If `current_database` is `NULL`, choose a database in the console and run
+the query again.
+
+## Development
+
+- [harbor-core](crates/harbor-core/) manages sessions, queries, table changes,
+  CSV transfers, and local storage.
+- [harbor-gpui](crates/harbor-gpui/) implements the native desktop interface.
+- [UI development guides](docs/gpui/) cover GPUI and GPUI Kit in Portuguese.
+
+Run the workspace tests without a database server.
+
+```sh
+cargo test --locked --workspace
+```
+
+With Docker running, test against disposable MySQL 8.0 and MariaDB 11.4
+containers. The script isolates application settings in a temporary home
+directory and removes the containers afterward.
+
+```sh
+bash scripts/test-gpui-databases.sh
+```
+
+These tests modify data. If you set `MYSQL_TEST_URL` manually, use a
+disposable database.
+
+## License
+
+Harbor is licensed under the [GNU General Public License v3.0 only](LICENSE).
+Commercial use is welcome. You can sell copies, support, or custom builds.
+If you distribute modified versions, you must license them under GPLv3.
+If you distribute binaries, you must also make the corresponding source
+available to recipients under the terms of the license.

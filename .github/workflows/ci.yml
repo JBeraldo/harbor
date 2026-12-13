@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  database:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["mysql:8.0", "mariadb:11.4"]
+    services:
+      database:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: harbor-test-password
+          MYSQL_ROOT_HOST: "%"
+          MYSQL_DATABASE: harbor_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="$(command -v mariadb-admin || command -v mysqladmin) ping -h localhost -u root -pharbor-test-password"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=15
+    env:
+      MYSQL_TEST_URL: mysql://root:harbor-test-password@127.0.0.1:3306/harbor_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p harbor-core -- --include-ignored
+
+  gpui:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p harbor-gpui

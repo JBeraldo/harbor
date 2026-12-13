@@ -1,0 +1,554 @@
+use super::*;
+use gpui_kit::{
+    TestAppContext,
+    base::Root,
+    test::{TestAppContextExt, TestWindowExt},
+};
+use harbor_core::{
+    connection::{ConnectionInfo, DatabaseEngine},
+    table::metadata::TableMetadataCache,
+    workspace_state::DatabaseSession,
+};
+use mysql::prelude::Queryable;
+use std::{sync::Mutex, time::Duration};
+
+async fn open_table(
+    cx: &mut TestAppContext,
+    many: bool,
+) -> (
+    gpui::AnyWindowHandle,
+    Entity<TableView>,
+    mysql::Opts,
+    String,
+) {
+    let options = mysql::Opts::from_url(&std::env::var("MYSQL_TEST_URL").unwrap()).unwrap();
+    let mut conn = mysql::Conn::new(options.clone()).unwrap();
+    let table = format!("gpui_{}", uuid::Uuid::new_v4().simple());
+    conn.query_drop(format!(
+        "CREATE TABLE `{table}` (id INT PRIMARY KEY, body TEXT) ENGINE=InnoDB"
+    ))
+    .unwrap();
+    conn.query_drop(format!("INSERT INTO `{table}` VALUES (1, 'before')"))
+        .unwrap();
+    if many {
+        let values = (2..=51)
+            .map(|id| format!("({id}, '{}')", r#"{"active":true}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        conn.query_drop(format!("INSERT INTO `{table}` VALUES {values}"))
+            .unwrap();
+    }
+    let database = options.get_db_name().unwrap().to_owned();
+    let connection = Connection {
+        profile_id: "integration".into(),
+        info: Arc::new(ConnectionInfo {
+            profile_name: "Integration".into(),
+            host: options.get_ip_or_hostname().into_owned(),
+            port: options.get_tcp_port(),
+            engine: DatabaseEngine::MySql,
+            databases: vec![database.clone()],
+            selected_database: Some(database.clone()),
+        }),
+        session: Arc::new(DatabaseSession {
+            connection: Mutex::new(SessionConnection {
+                conn,
+                table_metadata: TableMetadataCache::default(),
+            }),
+            options: options.clone(),
+        }),
+        queries: Arc::default(),
+        database: Some(database.clone()),
+    };
+    cx.update(crate::init);
+    let mut view = None;
+    let handle = cx.add_window(|window, cx| {
+        let entity = cx.new(|cx| {
+            TableView::new(
+                TableSpec {
+                    database,
+                    page_size: 50,
+                    table: table.clone(),
+                    ..Default::default()
+                },
+                connection,
+                window,
+                cx,
+            )
+        });
+        view = Some(entity.clone());
+        Root::new(entity, window, cx)
+    });
+    let view = view.unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        view.read(cx).data.is_some() || !view.read(cx).error.is_empty()
+    })
+    .await;
+    (handle.into(), view, options, table)
+}
+
+async fn click_actions(
+    cx: &mut TestAppContext,
+    handle: gpui::AnyWindowHandle,
+    view: &Entity<TableView>,
+    actions: &[&'static str],
+) {
+    for &id in actions {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(id, cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+            !view.read(cx).busy()
+        })
+        .await;
+        cx.update(|cx| assert!(view.read(cx).error.is_empty(), "{}", view.read(cx).error));
+    }
+}
+
+#[gpui_kit::test]
+#[ignore = "requires a disposable MYSQL_TEST_URL"]
+async fn tab_moves_between_editable_cells(cx: &mut TestAppContext) {
+    let (handle, view, options, table) = open_table(cx, false).await;
+    let mut db = mysql::Conn::new(options).unwrap();
+    db.query_drop(format!("ALTER TABLE `{table}` ADD note VARCHAR(100)"))
+        .unwrap();
+    click_actions(cx, handle, &view, &["structure", "data"]).await;
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.double_click(("table-cell", 1usize), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.input("alpha", cx);
+        w.press("tab", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).dirty() && view.read(cx).editing());
+        w.input("beta", cx);
+        w.press("shift-tab", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.press("escape", cx);
+    })
+    .unwrap();
+    click_actions(cx, handle, &view, &["review", "apply-changes"]).await;
+    let row: Option<(String, String)> = db
+        .query_first(format!("SELECT body,note FROM `{table}`"))
+        .unwrap();
+    assert_eq!(row, Some(("alpha".into(), "beta".into())));
+    db.query_drop(format!("DROP TABLE `{table}`")).unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "requires a disposable MYSQL_TEST_URL"]
+async fn nullable_edits_and_draft_cancellation(cx: &mut TestAppContext) {
+    let (handle, view, options, table) = open_table(cx, false).await;
+    let mut db = mysql::Conn::new(options).unwrap();
+    db.query_drop(format!("UPDATE `{table}` SET body=NULL"))
+        .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("refresh", cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+        !view.read(cx).busy()
+    })
+    .await;
+    for changed in [false, true] {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.double_click(("table-cell", 1usize), cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(view.read(cx).editing());
+            if changed {
+                w.input("x", cx);
+                w.press("backspace", cx);
+                w.click(("table-cell", 0usize), cx);
+            } else {
+                w.press("enter", cx);
+            }
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert!(
+                !view.read(cx).editing(),
+                "blur or enter left editor open changed={changed}"
+            );
+            assert_eq!(view.read(cx).dirty(), changed);
+        });
+    }
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("add-row", cx);
+        w.render_frame(cx);
+        w.input("2", cx);
+        w.press("escape", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert!(!view.read(cx).editing());
+        assert_eq!(view.read(cx).changes.count(), 1);
+    });
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("add-row", cx);
+        w.render_frame(cx);
+        w.input("2", cx);
+        w.press("tab", cx);
+        w.input("replace with NULL", cx);
+        w.click(("insert-mode", 1usize), cx);
+        w.render_frame(cx);
+        w.within("popup-menu").click(1usize, cx);
+    })
+    .unwrap();
+    click_actions(cx, handle, &view, &["stage-row", "review", "apply-changes"]).await;
+    let rows: Vec<(i32, Option<String>)> = db
+        .query(format!("SELECT * FROM `{table}` ORDER BY id"))
+        .unwrap();
+    assert_eq!(rows, vec![(1, Some(String::new())), (2, None)]);
+    db.query_drop(format!("DROP TABLE `{table}`")).unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "requires a disposable MYSQL_TEST_URL"]
+async fn inline_edits_and_inserts(cx: &mut TestAppContext) {
+    let (handle, view, options, table) = open_table(cx, false).await;
+    for key in ["escape", "enter"] {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.double_click(("table-cell", 1usize), cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("table-inner").visible());
+            assert!(view.read(cx).editing());
+            w.input("updated", cx);
+            w.press(key, cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert!(!view.read(cx).editing(), "{key}");
+            assert_eq!(view.read(cx).dirty(), key == "enter");
+        });
+    }
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("add-row", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("table-inner").visible());
+        assert_eq!(w.find_all(("row", 1usize)).len(), 1);
+        w.input("2", cx);
+        w.press("tab", cx);
+        w.input("new", cx);
+        w.click("stage-row", cx);
+    })
+    .unwrap();
+    click_actions(cx, handle, &view, &["review", "apply-changes"]).await;
+    let mut verify = mysql::Conn::new(options).unwrap();
+    let rows: Vec<(i32, String)> = verify
+        .query(format!("SELECT * FROM `{table}` ORDER BY id"))
+        .unwrap();
+    assert_eq!(rows, vec![(1, "updated".to_owned()), (2, "new".to_owned())]);
+    verify.query_drop(format!("DROP TABLE `{table}`")).unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "requires a disposable MYSQL_TEST_URL"]
+async fn filters_and_menus_restore_the_grid_after_cancelling_an_insert(cx: &mut TestAppContext) {
+    let (handle, view, options, table) = open_table(cx, false).await;
+    for (input, button, count) in [
+        ("id = 2", "filter", 0),
+        ("", "clear", 1),
+        ("unknown_column = 3", "filter", 1),
+        ("", "clear", 1),
+    ] {
+        if !input.is_empty() {
+            cx.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                w.within("where-input").click("input-state", cx);
+                w.input(input, cx);
+            })
+            .unwrap();
+        }
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(button, cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+            !view.read(cx).busy()
+        })
+        .await;
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert_eq!(
+                v.error.is_empty(),
+                !input.starts_with("unknown"),
+                "{}",
+                v.error
+            );
+            assert_eq!(v.data.as_ref().unwrap().rows.len(), count);
+        });
+        if count == 0 {
+            cx.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("add-row", cx);
+                w.render_frame(cx);
+                assert!(w.find(("table-cell", 1usize)).visible());
+                w.input("2", cx);
+                w.press("tab", cx);
+                w.input("draft", cx);
+                w.press("shift-tab", cx);
+                w.press("escape", cx);
+            })
+            .unwrap();
+            cx.update(|cx| assert!(!view.read(cx).editing() && !view.read(cx).dirty()));
+        }
+    }
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("table-cell", 1usize), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("copy-menu", cx);
+        w.render_frame(cx);
+        w.within("popup-menu").click(0usize, cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("before")
+        )
+    });
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("columns", cx);
+        w.render_frame(cx);
+        w.within("popup-menu").click(1usize, cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find(("table-cell", 1usize)).is_none());
+        assert!(view.read(cx).selected.is_empty());
+        w.click("add-row", cx);
+        w.render_frame(cx);
+        assert!(w.find(("insert-mode", 1usize)).visible());
+        w.click("back-to-table", cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("table-cell", 1usize)).is_none());
+        w.click("columns", cx);
+        w.render_frame(cx);
+        w.within("popup-menu").click(2usize, cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find(("table-cell", 1usize)).visible());
+        w.click("table-more", cx);
+        w.render_frame(cx);
+        w.within("popup-menu").click(3usize, cx);
+    })
+    .unwrap();
+    mysql::Conn::new(options)
+        .unwrap()
+        .query_drop(format!("DROP TABLE `{table}`"))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "requires a disposable MYSQL_TEST_URL"]
+async fn navigate_pages_and_clear_a_filtered_json_selection(cx: &mut TestAppContext) {
+    let (handle, view, options, table) = open_table(cx, true).await;
+    for action in [
+        "next",
+        "prev",
+        "structure",
+        "ddl",
+        "data",
+        "refresh",
+        "next",
+    ] {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(action, cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+            !view.read(cx).busy()
+        })
+        .await;
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert!(v.error.is_empty(), "{action} {}", v.error);
+            match action {
+                "next" => assert_eq!(v.offset, 50),
+                "structure" => assert!(v.schema.is_some()),
+                "ddl" => assert!(v.spec.ddl && v.ddl.is_some()),
+                _ => assert_eq!(v.offset, 0),
+            }
+        });
+    }
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("table-cell", 1usize), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).selected, vec![0]);
+        assert!(view.read(cx).inspection.is_some());
+        w.click("edit-json", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.input("invalid", cx);
+        w.click("stage-cell", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).error.contains("Invalid JSON"));
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(!view.read(cx).editing() && !view.read(cx).dirty());
+        assert!(view.read(cx).error.is_empty());
+        w.click("delete-rows", cx);
+        w.render_frame(cx);
+        w.click("confirm-delete", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).dirty());
+        w.click("discard", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(!view.read(cx).dirty());
+        assert!(view.read(cx).selected.is_empty());
+        w.click(("table-cell", 1usize), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).inspection.is_some());
+        w.within("search-loaded").click("input-state", cx);
+        w.input("no matches", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).selected.is_empty());
+        assert!(view.read(cx).inspection.is_none());
+    })
+    .unwrap();
+    mysql::Conn::new(options)
+        .unwrap()
+        .query_drop(format!("DROP TABLE `{table}`"))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "requires MYSQL_TEST_URL pointing to a disposable MySQL or MariaDB database"]
+async fn review_and_apply_updates_a_database_row(cx: &mut TestAppContext) {
+    let (handle, view, options, table) = open_table(cx, false).await;
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |table, cx| {
+            assert!(table.error.is_empty(), "{}", table.error);
+            let body = table
+                .data
+                .as_ref()
+                .unwrap()
+                .columns
+                .iter()
+                .position(|c| c == "body")
+                .unwrap();
+            table.stage(0, body, Some("after".into()), cx);
+            assert!(table.dirty());
+        });
+        window.render_frame(cx);
+        window.click("review", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+        matches!(view.read(cx).panel, Some(ChangePanel::Review(..)))
+            || !view.read(cx).error.is_empty()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        assert!(view.read(cx).error.is_empty(), "{}", view.read(cx).error);
+        window.click("apply-changes", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+        !view.read(cx).dirty() || !view.read(cx).error.is_empty()
+    })
+    .await;
+    cx.update(|cx| assert!(view.read(cx).error.is_empty(), "{}", view.read(cx).error));
+    let mut verify = mysql::Conn::new(options.clone()).unwrap();
+    let value: Option<String> = verify
+        .query_first(format!("SELECT body FROM `{table}` WHERE id=1"))
+        .unwrap();
+    assert_eq!(value.as_deref(), Some("after"));
+    cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+        (!view.read(cx).busy() && view.read(cx).data.is_some()) || !view.read(cx).error.is_empty()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |table, cx| {
+            assert!(table.error.is_empty(), "{}", table.error);
+            let body = table
+                .data
+                .as_ref()
+                .unwrap()
+                .columns
+                .iter()
+                .position(|c| c == "body")
+                .unwrap();
+            table.stage(0, body, Some("local draft".into()), cx);
+            assert!(table.dirty());
+        });
+        window.render_frame(cx);
+        window.click("review", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+        matches!(view.read(cx).panel, Some(ChangePanel::Review(..)))
+            || !view.read(cx).error.is_empty()
+    })
+    .await;
+    verify
+        .query_drop(format!(
+            "UPDATE `{table}` SET body = 'external change' WHERE id = 1"
+        ))
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        assert!(view.read(cx).error.is_empty(), "{}", view.read(cx).error);
+        window.click("apply-changes", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+        !view.read(cx).error.is_empty()
+    })
+    .await;
+    cx.update(|cx| assert!(view.read(cx).dirty()));
+    let value: Option<String> = verify
+        .query_first(format!("SELECT body FROM `{table}` WHERE id=1"))
+        .unwrap();
+    assert_eq!(value.as_deref(), Some("external change"));
+    verify.query_drop(format!("DROP TABLE `{table}`")).unwrap();
+}
