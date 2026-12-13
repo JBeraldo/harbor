@@ -1,10 +1,16 @@
-# GPUI e GPUI Kit no Harbor
+# GPUI and GPUI Kit in Harbor
 
-Guias de consulta e boas práticas para a interface nativa em [`crates/harbor-gpui`](../../crates/harbor-gpui/README.md):
+These guides cover the native desktop interface in [`crates/harbor-gpui`](../../crates/harbor-gpui/README.md).
 
-- [Fundamentos de GPUI](GPUI.md): entidades, renderização, entrada e tarefas.
-- [GPUI Kit e práticas no Harbor](GPUI-KIT.md): inicialização, componentes, dados, acessibilidade e testes.
+- [GPUI fundamentals](GPUI.md) covers entities, rendering, input, and tasks.
+- [Using GPUI Kit in Harbor](GPUI-KIT.md) covers startup, components, data, accessibility, and testing.
 
-A aplicação usa `gpui-kit = "0.13"` e os recursos `tree-sitter-sql` e `test-support`; confira as versões resolvidas no [Cargo.lock](../../Cargo.lock) e as features no [manifesto](../../crates/harbor-gpui/Cargo.toml). GPUI Kit reexporta um snapshot versionado do GPUI (`gpui-pre`), por isso a documentação de [GPUI independente](https://gpui.rs/docs/) pode descrever APIs ou instruções de instalação diferentes. Para assinaturas exatas, confira a versão resolvida e a [API do gpui-kit 0.13.0](https://docs.rs/gpui-kit/0.13.0/gpui_kit/).
+## Version compatibility
 
-Estes arquivos são uma síntese adaptada ao Harbor, não uma cópia integral. Fontes: [documentação GPUI](https://gpui.rs/docs/) e [documentação GPUI Kit](https://gpui-kit.com/docs/), em particular seus [Coding Guides](https://gpui-kit.com/docs/coding-guides/). A documentação do Kit é disponibilizada sob [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); exemplos de código e software sob Apache-2.0. Reavalie estes guias ao atualizar dependências.
+Harbor uses `gpui-kit = "0.13"` with the `tree-sitter-sql` and `test-support` features. Check [Cargo.lock](../../Cargo.lock) for resolved versions and the [crate manifest](../../crates/harbor-gpui/Cargo.toml) for feature flags.
+
+GPUI Kit re-exports a versioned snapshot of GPUI (`gpui-pre`). The [standalone GPUI documentation](https://gpui.rs/docs/) may describe different APIs or installation steps. For exact signatures, check the resolved version against the [gpui-kit 0.13.0 API reference](https://docs.rs/gpui-kit/0.13.0/gpui_kit/). Review these guides when updating dependencies.
+
+## Sources and attribution
+
+These guides summarize and adapt the [GPUI documentation](https://gpui.rs/docs/) and [GPUI Kit documentation](https://gpui-kit.com/docs/) for Harbor, particularly the Kit’s [Coding Guides](https://gpui-kit.com/docs/coding-guides/). GPUI Kit licenses its documentation under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and its code examples and software under Apache-2.0.

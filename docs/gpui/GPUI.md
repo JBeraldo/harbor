@@ -1,35 +1,37 @@
-# GPUI: fundamentos e boas práticas
+# GPUI fundamentals and best practices
 
-Estas orientações resumem a [documentação oficial do GPUI](https://gpui.rs/docs/) e a [documentação do GPUI Kit](https://gpui-kit.com/docs/), adaptadas ao Harbor. Veja o [índice](README.md) para a ressalva sobre versões.
+This guide adapts the [GPUI documentation](https://gpui.rs/docs/) and [GPUI Kit documentation](https://gpui-kit.com/docs/) for Harbor. Check [version compatibility](README.md#version-compatibility) before using an API.
 
-## Estado, entidades e renderização
+## State, entities, and rendering
 
-- `Entity<T>` é um identificador para estado mantido pela aplicação; use `cx.new` para criar uma entidade e os contextos para ler ou alterar seu conteúdo. Uma entidade cujo tipo implementa `Render` pode ser uma view.
-- Uma view mantém estado entre renderizações; a árvore de elementos retornada por `render` é reconstruída. Guarde texto, seleção, tarefas e inscrições que precisam sobreviver fora dos elementos temporários.
-- Use `RenderOnce` para trechos reutilizáveis descritos por parâmetros; use uma entidade quando o componente possuir estado duradouro, tarefas ou inscrições. Escolha um `Element` customizado apenas quando os elementos existentes não resolverem layout ou pintura.
-- Ao alterar estado que afeta a apresentação, chame `cx.notify()` quando necessário para invalidar a view. Use `cx.emit` e eventos tipados para comunicar uma ocorrência sem acoplar a origem ao consumidor.
-- Atribua IDs estáveis aos elementos interativos ou com estado associado, únicos no escopo relevante. Em coleções que mudam de ordem, prefira a identidade do domínio ao índice visual.
+- `Entity<T>` is a handle to state managed by the application. Create an entity with `cx.new` and use contexts to read or update it. An entity can serve as a view when its type implements `Render`.
+- A view retains its state between renders. Each call to `render` rebuilds the element tree, so keep persistent text, selections, tasks, and subscriptions outside temporary elements.
+- Use `RenderOnce` for reusable components defined by their parameters. Use an entity for components that own long-lived state, tasks, or subscriptions. Implement a custom `Element` only when existing elements cannot handle the layout or painting you need.
+- When a state change affects the UI, call `cx.notify()` as needed to invalidate the view. Use `cx.emit` and typed events to report changes without coupling the sender to its listeners.
+- Give interactive and stateful elements stable IDs that are unique within their scope. If a collection can change order, use each item’s own ID instead of its position.
 
-Fontes: [Entity](https://gpui-kit.com/docs/entity/), [Render](https://gpui-kit.com/docs/render/), [RenderOnce](https://gpui-kit.com/docs/render-once/) e [ElementId](https://gpui-kit.com/docs/element_id/).
+See [Entity](https://gpui-kit.com/docs/entity/), [Render](https://gpui-kit.com/docs/render/), [RenderOnce](https://gpui-kit.com/docs/render-once/), and [ElementId](https://gpui-kit.com/docs/element_id/).
 
-## Contextos e eventos
+## Contexts and events
 
-- `App` dá acesso ao estado e aos serviços da aplicação; `Context<T>` acrescenta operações ligadas à entidade atual. `Window` representa a janela e seu estado, não substitui o contexto da aplicação.
-- Prefira passar o contexto mais específico que o trabalho precisa e mantenha atualizações curtas. Não mantenha referências emprestadas de contexto, janela ou entidade através de um `await`.
-- Use `cx.listener` quando um callback precisar alterar a própria view. Use subscriptions para acompanhar outras entidades; mantenha o handle enquanto a inscrição for necessária ou use `detach` somente quando seu ciclo de vida for intencional.
-- Modele comandos de usuário com actions e keybindings; direcione-os pelo foco apropriado. Teste tanto teclado quanto ponteiro, especialmente em diálogos, editores e controles compostos.
+- `App` provides access to application state and services. `Context<T>` adds operations for the current entity. Use `Window` for window-specific state and the application context for shared state.
+- Pass the narrowest context the operation needs and keep updates short. Avoid holding borrowed references to contexts, windows, or entities across an `await`.
+- Use `cx.listener` when a callback needs to update its own view. Subscribe to other entities to observe changes. Keep the subscription handle for as long as you need updates. Use `detach` only when you intend the subscription to outlive the handle.
+- Represent user commands with actions and key bindings. Route them through the appropriate focus target. Test keyboard and pointer input, especially in dialogs, editors, and composite controls.
 
-Fontes: [Context](https://gpui-kit.com/docs/context/), [Event](https://gpui-kit.com/docs/event/), [Focus](https://gpui-kit.com/docs/focus/) e [Action](https://gpui-kit.com/docs/action/).
+See [Context](https://gpui-kit.com/docs/context/), [Event](https://gpui-kit.com/docs/event/), [Focus](https://gpui-kit.com/docs/focus/), and [Action](https://gpui-kit.com/docs/action/).
 
-## Tarefas e trabalho em segundo plano
+## Tasks and background work
 
-- Uma `Task` pendente é cancelada quando seu handle é descartado. Armazene-a, aguarde-a ou faça `detach` deliberadamente; escolha quem pode cancelar o trabalho e quando.
-- `cx.spawn` permite coordenar trabalho assíncrono no contexto de interface; operações bloqueantes de banco, disco ou CPU devem ser movidas para `cx.background_spawn` ou outro executor apropriado. Retorne dados próprios e aplique o resultado à entidade no contexto da interface.
-- A entidade ou a janela pode ter sido destruída antes do retorno: trate a falha da atualização quando relevante. Evite sobrescrever o estado atual com respostas antigas: compare conexão, operação ou geração antes de aplicar o resultado.
-- Trate falhas de operações visíveis ao usuário e mantenha estados de carregamento e cancelamento coerentes. Não use `detach` como forma de ignorar erros sem uma decisão explícita.
+- Dropping the handle to a pending `Task` cancels it. Decide who can cancel the task and when, then store the handle, await the task, or explicitly call `detach`.
+- Use `cx.spawn` to coordinate asynchronous work on the UI thread. Move blocking database calls, disk I/O, and CPU-intensive work to `cx.background_spawn` or another suitable executor. Return owned data and update the entity on the UI thread.
+- The entity or window may be gone when a task finishes. Handle failed updates where appropriate. Before applying a result, check the connection, operation, or generation ID so stale responses cannot overwrite newer state.
+- Report failures for user-visible operations and keep loading and cancellation states consistent. Decide how to handle errors before detaching a task.
 
-O carregamento de completions em [`console/mod.rs`](../../crates/harbor-gpui/src/console/mod.rs) exemplifica trabalho em segundo plano e validação da conexão antes de aplicar o resultado. Consulte [Task](https://gpui-kit.com/docs/task/) e os [Coding Guides](https://gpui-kit.com/docs/coding-guides/) para detalhes do ciclo de vida.
+The SQL completion loader in [`console/mod.rs`](../../crates/harbor-gpui/src/console/mod.rs) shows how to fetch data in the background and check the connection before applying results. See [Task](https://gpui-kit.com/docs/task/) and the [Coding Guides](https://gpui-kit.com/docs/coding-guides/) for details on task lifetimes.
 
-## Desempenho
+## Performance
 
-Mantenha `render` focado em compor a interface; evite consultas de banco, I/O bloqueante e processamento custoso a cada quadro. Para coleções grandes, use virtualização e limite trabalho e alocações por item visível. Meça gargalos antes de adicionar cache e defina sua invalidação. Consulte o [guia de view cache](https://gpui-kit.com/docs/view-cache/) e os guias de listas e tabelas do Kit.
+Keep `render` focused on composing the UI. Avoid database queries, blocking I/O, and expensive processing on every frame. Virtualize large collections and limit work and allocations per visible item.
+
+Measure bottlenecks before adding a cache and define when to invalidate it. See the [view caching guide](https://gpui-kit.com/docs/view-cache/) and the Kit’s guides to lists and tables.

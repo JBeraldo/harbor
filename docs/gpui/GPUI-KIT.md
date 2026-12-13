@@ -1,45 +1,51 @@
-# GPUI Kit: práticas para o Harbor
+# Using GPUI Kit in Harbor
 
-A fachada `gpui-kit` reúne GPUI, `base`, `component` e assets. `base` oferece comportamento e infraestrutura; `component` fornece controles estilizados. Adicione `gpui-shell` apenas se o produto precisar hospedar extensões JavaScript. Use as APIs reexportadas pelo Kit para manter as camadas compatíveis. Consulte [arquitetura do Kit](https://gpui-kit.com/docs/) e [instalação](https://gpui-kit.com/docs/installation/).
+The `gpui-kit` crate brings together GPUI, `base`, `component`, and assets. The `base` module provides reusable behavior and infrastructure. The `component` module provides styled controls. Use the APIs the Kit re-exports to keep these layers compatible. Add `gpui-shell` only if the application needs to host JavaScript extensions.
 
-## Inicialização e janela
+See the [Kit architecture overview](https://gpui-kit.com/docs/) and [installation guide](https://gpui-kit.com/docs/installation/).
 
-O Harbor registra o catálogo de ícones com `application().with_assets(gpui_kit::assets::AllAssets)` e chama `gpui_kit::init(cx)` antes de criar componentes. Em [`main.rs`](../../crates/harbor-gpui/src/main.rs), a janela usa `cx.open_window` com uma única `base::Root` para hospedar os overlays. No macOS, a raiz transparente deixa aparecer o desfoque nativo da janela. Ao usar o helper `gpui_kit::open_window` em outras janelas, lembre que ele já cria a raiz.
+## Startup and window setup
 
-Fontes: [Getting Started](https://gpui-kit.com/docs/getting-started/) e [Window](https://gpui-kit.com/docs/window/).
+Harbor registers its icon catalog with `application().with_assets(gpui_kit::assets::AllAssets)` and calls `gpui_kit::init(cx)` before creating components.
 
-## Componentes e propriedade do estado
+In [`main.rs`](../../crates/harbor-gpui/src/main.rs), Harbor opens the window with `cx.open_window` and uses a single `base::Root` to host overlays. On macOS, the transparent root lets the native window blur show through. If you use `gpui_kit::open_window` for additional windows, the helper creates the root for you.
 
-- Comece pelos componentes de `gpui_kit::component`, seus estados e eventos documentados. Use `gpui_kit::base` quando for necessário construir uma apresentação própria sobre comportamento reutilizável.
-- Crie `Entity<InputState>`, `Entity<EditorState>` e estados similares na view proprietária, não em cada `render`. Atualize-os pela API do componente e assine os eventos relevantes.
-- Separe regras de domínio e persistência da apresentação: o Harbor compartilha lógica de dados com `harbor-core`; views coordenam interação e exibem resultados.
-- Para tabelas grandes, use `DataTable` e `TableDelegate`, com estado persistente e dados acessados por índice visível. Mantenha seleção, ordenação e edição consistentes quando linhas forem filtradas ou reordenadas. [`grid.rs`](../../crates/harbor-gpui/src/grid.rs) mostra o uso atual.
-- Preserve identificadores estáveis, trate vazio, carregamento, erro e desabilitado, e evite reconstruir controles com estado por conveniência.
+See [Getting Started](https://gpui-kit.com/docs/getting-started/) and [Window](https://gpui-kit.com/docs/window/).
 
-Consulte o [catálogo de componentes](https://gpui-kit.com/component/) e confira a API específica de cada componente na versão instalada.
+## Components and state ownership
 
-## Tema, foco e acessibilidade
+- Start with the controls in `gpui_kit::component` and their documented states and events. Use `gpui_kit::base` when you need a custom appearance with reusable behavior.
+- Create `Entity<InputState>`, `Entity<EditorState>`, and similar state once in the owning view. Keep them across calls to `render`. Update them through the component API and subscribe to relevant events.
+- Keep domain logic and persistence in `harbor-core`. Views coordinate user interactions and display results.
+- For large tables, use `DataTable` and `TableDelegate` with persistent state. Access rows by visible index and keep selection, sorting, and edits consistent when rows move or filters change. See [`grid.rs`](../../crates/harbor-gpui/src/grid.rs) for Harbor’s implementation.
+- Preserve stable IDs and reuse stateful controls. Handle empty, loading, error, and disabled states.
 
-- Prefira tokens semânticos do tema a cores locais repetidas. O Harbor configura as cores, as superfícies translúcidas e a resposta ao modo claro ou escuro em [`appearance.rs`](../../crates/harbor-gpui/src/appearance.rs). Verifique contraste e estados de foco, seleção, hover e desabilitado.
-- Prefira controles padrão para ações comuns. Para controles customizados, implemente papel, nome acessível, estado e ações apropriados; um ID estável não substitui o nome acessível.
-- Garanta navegação por teclado, foco visível, ordem de Tab coerente e retorno de foco após fechar overlays. Atalhos precisam respeitar o contexto e não conflitar com a edição de texto.
-- Para texto que precisa ser exposto a tecnologias assistivas, considere `Label` em vez de depender apenas de uma string filha; confira a semântica do componente usado.
+Browse the [component catalog](https://gpui-kit.com/component/) and check each component’s API against the installed version.
 
-Fontes: [Design Guides](https://gpui-kit.com/docs/design-guides/), [Accessibility](https://gpui-kit.com/docs/accessibility/) e [Focus](https://gpui-kit.com/docs/focus/).
+## Theming, focus, and accessibility
 
-## Validação no projeto
+- Use semantic theme tokens rather than repeating color values. Harbor configures colors, translucent surfaces, and light and dark mode in [`appearance.rs`](../../crates/harbor-gpui/src/appearance.rs). Check contrast and the focus, selection, hover, and disabled states.
+- Prefer standard controls for common actions. Give custom controls an appropriate role, accessible name, state, and actions. Even controls with stable IDs need accessible names.
+- Support keyboard navigation, visible focus, and a logical tab order. Restore focus when an overlay closes. Scope shortcuts so they do not interfere with text editing.
+- When assistive technology needs access to text, consider using `Label` instead of a plain string child. Check the semantics of the enclosing component.
+
+See [Design Guides](https://gpui-kit.com/docs/design-guides/), [Accessibility](https://gpui-kit.com/docs/accessibility/), and [Focus](https://gpui-kit.com/docs/focus/).
+
+## Testing in Harbor
 
 ```sh
 cargo run -p harbor-gpui
 cargo test --locked -p harbor-gpui
 ```
 
-O manifesto habilita `test-support` para testes. Prefira testes de lógica no `harbor-core` quando não dependem de interface e testes GPUI para comportamento de foco, eventos, teclado e interação. Para fluxos de console e revisão de tabela com MySQL e MariaDB descartáveis, execute `scripts/test-gpui-databases.sh`; ele exige Docker. Verifique manualmente mudanças visuais e de acessibilidade nas plataformas relevantes. Veja o [README da aplicação](../../crates/harbor-gpui/README.md) e o [guia de testes](https://gpui-kit.com/docs/test/).
+The crate manifest enables `test-support` for tests. Test logic that runs independently of the UI in `harbor-core`. Use GPUI tests for focus, events, keyboard input, and other interactions.
 
-## Revisão de mudanças
+With Docker running, use `scripts/test-gpui-databases.sh` to exercise the SQL console and table change review against disposable MySQL and MariaDB instances. Manually verify visual and accessibility changes on each relevant platform. See the [desktop app README](../../crates/harbor-gpui/README.md) and [testing guide](https://gpui-kit.com/docs/test/).
 
-1. O estado tem um proprietário claro e sobrevive pelo tempo necessário?
-2. Eventos, foco e IDs continuam corretos após atualizações e reordenações?
-3. I/O bloqueante está fora da thread de interface e respostas antigas são descartadas?
-4. Componentes, tema, teclado e semântica acessível atendem ao fluxo?
-5. Os testes adequados cobrem comportamento e falhas relevantes?
+## Review checklist
+
+1. Does each piece of state have a clear owner, and does it persist as long as needed?
+2. Do events, focus, and IDs still work after updates and reordering?
+3. Does blocking I/O run off the UI thread? Does the view discard stale responses?
+4. Do the controls, theme, keyboard behavior, and accessibility semantics support the intended workflow?
+5. Do tests cover the expected behavior and relevant failure cases?

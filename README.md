@@ -57,7 +57,7 @@ the query again.
 - [harbor-core](crates/harbor-core/) manages sessions, queries, table changes,
   CSV transfers, and local storage.
 - [harbor-gpui](crates/harbor-gpui/) implements the native desktop interface.
-- [UI development guides](docs/gpui/) cover GPUI and GPUI Kit in Portuguese.
+- [UI development guides](docs/gpui/) cover GPUI fundamentals and how Harbor uses GPUI Kit.
 
 Run the workspace tests without a database server.
 
