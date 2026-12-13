@@ -86,7 +86,7 @@ fn apply(mode: ThemeMode, cx: &mut App) {
 pub fn backdrop(cx: &App) -> gpui::Background {
     let theme = Theme::global(cx);
     let tint = theme.sidebar;
-    let opacity = if !cfg!(target_os = "macos") {
+    let opacity = if !cfg!(any(target_os = "macos", target_os = "linux")) {
         1.
     } else if theme.is_dark() {
         0.61

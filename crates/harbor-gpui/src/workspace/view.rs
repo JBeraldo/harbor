@@ -408,6 +408,17 @@ impl Workspace {
                 .border_b_0()
                 .child(bar)
                 .into_any_element()
+        } else if cfg!(target_os = "linux") {
+            let owner = cx.weak_entity();
+            TitleBar::new()
+                .h(px(58.))
+                .bg(gpui::transparent_black())
+                .border_b_0()
+                .on_close_window(move |_, window, cx| {
+                    let _ = owner.update(cx, |this, cx| this.request_close(None, window, cx));
+                })
+                .child(bar)
+                .into_any_element()
         } else {
             bar.pl_4().flex_none().w_full().into_any_element()
         }

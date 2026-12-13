@@ -106,7 +106,7 @@ fn open_workspace(primary: bool, cx: &mut App) {
                 .then(|| gpui::point(px(19.), px(22.))),
         }),
         app_owns_titlebar_drag: cfg!(target_os = "macos"),
-        window_background: if cfg!(target_os = "macos") {
+        window_background: if cfg!(any(target_os = "macos", target_os = "linux")) {
             WindowBackgroundAppearance::Blurred
         } else {
             WindowBackgroundAppearance::Opaque
@@ -118,7 +118,7 @@ fn open_workspace(primary: bool, cx: &mut App) {
         let view = cx.new(|cx| Workspace::new(primary, window, cx));
         cx.new(|cx| {
             let root = gpui_kit::base::Root::new(view, window, cx);
-            if cfg!(target_os = "macos") {
+            if cfg!(any(target_os = "macos", target_os = "linux")) {
                 root.bg(transparent_black())
             } else {
                 root

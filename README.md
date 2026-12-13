@@ -26,6 +26,18 @@ directly to the server.
 Install [Rust and Cargo](https://rustup.rs/) using stable Rust 1.95 or later.
 On macOS, install the Xcode Command Line Tools.
 
+On Linux, Harbor requires a Wayland session. Install a C compiler, `pkg-config`,
+and the development packages for FreeType, Fontconfig, Wayland, and xkbcommon.
+Blur depends on compositor support. For example:
+
+```sh
+# Debian / Ubuntu
+sudo apt install build-essential pkg-config libfreetype6-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev
+
+# Fedora
+sudo dnf install gcc gcc-c++ pkgconf-pkg-config freetype-devel fontconfig-devel wayland-devel libxkbcommon-devel
+```
+
 ```sh
 git clone https://github.com/JBeraldo/harbor.git
 cd harbor
