@@ -115,6 +115,27 @@ pub fn set_macos_menus(cx: &mut App) {
         });
     });
     cx.on_action(|_: &OpenSql, cx| with_active_workspace(cx, Workspace::open_file));
+    cx.on_action(|_: &SaveSql, cx| {
+        with_active_workspace(cx, |workspace, window, cx| {
+            workspace.save_file(false, window, cx)
+        });
+    });
+    cx.on_action(|_: &SaveAs, cx| {
+        with_active_workspace(cx, |workspace, window, cx| {
+            workspace.save_file(true, window, cx)
+        });
+    });
+    cx.on_action(|_: &NewWindow, cx| open_workspace(false, cx));
+    cx.on_action(|_: &CloseTab, cx| {
+        with_active_workspace(cx, |workspace, window, cx| {
+            workspace.request_close(Some(workspace.active.clone()), window, cx);
+        });
+    });
+    cx.on_action(|_: &CloseWindow, cx| {
+        with_active_workspace(cx, |workspace, window, cx| {
+            workspace.request_close(None, window, cx)
+        });
+    });
     cx.on_action(|_: &ShowSavedQueries, cx| {
         with_active_workspace(cx, |workspace, window, cx| {
             workspace.open_library(Panel::Saved, window, cx);
@@ -133,7 +154,17 @@ pub fn set_macos_menus(cx: &mut App) {
         ]),
         Menu::new("File").items([
             MenuItem::action("New Console", NewConsole),
+            MenuItem::action("New Window", NewWindow),
             MenuItem::action("Open SQL File…", OpenSql),
+            MenuItem::separator(),
+            MenuItem::action("Save", SaveSql),
+            MenuItem::action("Save As…", SaveAs),
+            MenuItem::separator(),
+            MenuItem::action("Saved Queries", ShowSavedQueries),
+            MenuItem::action("Query History", ShowQueryHistory),
+            MenuItem::separator(),
+            MenuItem::action("Close Tab", CloseTab),
+            MenuItem::action("Close Window", CloseWindow),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", Undo, OsAction::Undo),
@@ -143,10 +174,6 @@ pub fn set_macos_menus(cx: &mut App) {
             MenuItem::os_action("Copy", Copy, OsAction::Copy),
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
-        ]),
-        Menu::new("View").items([
-            MenuItem::action("Saved Queries", ShowSavedQueries),
-            MenuItem::action("Query History", ShowQueryHistory),
         ]),
     ]);
 }
