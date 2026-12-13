@@ -1,8 +1,7 @@
 use super::*;
-use crate::{
-    appearance::{glass, section, sidebar_item},
-    console::Panel,
-};
+#[cfg(not(target_os = "macos"))]
+use crate::appearance::{section, sidebar_item};
+use crate::{appearance::glass, console::Panel};
 use gpui::TestSupportExt;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
@@ -414,7 +413,12 @@ impl Workspace {
         }
     }
 
-    fn open_library(&mut self, target: Panel, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_library(
+        &mut self,
+        target: Panel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !matches!(self.active_tab(), Some(Tab::Sql { .. })) {
             self.new_console(String::new(), None, window, cx);
         }
@@ -423,6 +427,7 @@ impl Workspace {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn navigation(&self, cx: &Context<Self>) -> impl IntoElement {
         let panel = match self.active_tab() {
             Some(Tab::Sql { view, .. }) => view.read(cx).panel,
@@ -578,8 +583,10 @@ impl Workspace {
             .px_2()
             .pb_2()
             .gap_4()
-            .overflow_hidden()
-            .child(self.navigation(cx))
+            .overflow_hidden();
+        #[cfg(not(target_os = "macos"))]
+        let explorer = explorer.child(self.navigation(cx));
+        let explorer = explorer
             .child(div().flex_1().min_h_0().child(self.explorer.clone()))
             .child(
                 Button::new("manage")

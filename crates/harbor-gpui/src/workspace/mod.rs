@@ -1,4 +1,6 @@
+mod events;
 mod files;
+mod persistence;
 mod session;
 mod view;
 
@@ -11,7 +13,7 @@ use gpui_kit::{
     component::input::{InputEvent, InputState},
 };
 use session::{Document, Layout, Session};
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 gpui_kit::actions!(
@@ -96,6 +98,79 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+#[cfg(target_os = "macos")]
+pub fn set_macos_menus(cx: &mut App) {
+    use crate::console::Panel;
+    use gpui_kit::{
+        Menu, MenuItem, OsAction, SystemMenuType,
+        component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
+    };
+
+    gpui_kit::actions!(harbor, [Quit, ShowSavedQueries, ShowQueryHistory]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.on_action(|_: &NewConsole, cx| {
+        with_active_workspace(cx, |workspace, window, cx| {
+            workspace.new_console(String::new(), None, window, cx);
+        });
+    });
+    cx.on_action(|_: &OpenSql, cx| with_active_workspace(cx, Workspace::open_file));
+    cx.on_action(|_: &ShowSavedQueries, cx| {
+        with_active_workspace(cx, |workspace, window, cx| {
+            workspace.open_library(Panel::Saved, window, cx);
+        });
+    });
+    cx.on_action(|_: &ShowQueryHistory, cx| {
+        with_active_workspace(cx, |workspace, window, cx| {
+            workspace.open_library(Panel::History, window, cx);
+        });
+    });
+    cx.set_menus([
+        Menu::new("Harbor").items([
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit Harbor", Quit),
+        ]),
+        Menu::new("File").items([
+            MenuItem::action("New Console", NewConsole),
+            MenuItem::action("Open SQL File…", OpenSql),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Saved Queries", ShowSavedQueries),
+            MenuItem::action("Query History", ShowQueryHistory),
+        ]),
+    ]);
+}
+
+#[cfg(target_os = "macos")]
+fn with_active_workspace(
+    cx: &mut App,
+    update: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) {
+    let Some(window) = cx.active_window() else {
+        return;
+    };
+    // Wait for action dispatch to release the window before updating its workspace.
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |root, window, cx| {
+            if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+                && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
+            {
+                workspace.update(cx, |workspace, cx| update(workspace, window, cx));
+            }
+        });
+    });
+}
+
 enum Tab {
     Sql {
         doc: Document,
@@ -156,7 +231,7 @@ pub struct Workspace {
     renaming: Option<Entity<InputState>>,
     resize: Option<(f32, f32)>,
     status: String,
-    save_task: Option<gpui::Task<()>>,
+    saves: persistence::Saves,
 }
 
 impl Workspace {
@@ -211,7 +286,7 @@ impl Workspace {
             renaming: None,
             resize: None,
             status,
-            save_task: None,
+            saves: Default::default(),
         };
         if let Some(state) = &mut restored {
             let initial = state
@@ -230,6 +305,9 @@ impl Workspace {
             this.pending = restored;
         } else {
             this.new_console(String::new(), None, window, cx);
+        }
+        if primary {
+            cx.on_app_quit(|this, cx| this.flush_on_quit(cx)).detach();
         }
         let owner = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -284,208 +362,6 @@ impl Workspace {
         }
         cx.notify();
         false
-    }
-
-    fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
-        match event {
-            Event::Changed => {}
-            Event::Manage => {
-                let allowed = !self.busy(cx) && !self.table_dirty(cx);
-                self.explorer.update(cx, |e, cx| {
-                    e.set_connect_allowed(allowed, cx);
-                    e.manage(window, cx);
-                });
-            }
-            Event::RequestDisconnect => {
-                if self.may_connect(cx) {
-                    self.explorer.update(cx, |e, cx| e.disconnect(cx));
-                }
-            }
-            Event::Connected(conn) => self.change_connection(Some(conn), window, cx),
-            Event::Disconnected => self.change_connection(None, window, cx),
-            Event::SelectDatabase(db) => {
-                if !self.busy(cx) && self.may_switch(cx) {
-                    self.pending_saved = None;
-                    self.explorer
-                        .update(cx, |e, cx| e.select_database(db, window, cx));
-                } else {
-                    self.status = "Finish the current operation before changing databases.".into();
-                }
-            }
-            Event::DatabaseFailed => self.pending_saved = None,
-            Event::DatabaseUnknown => {
-                self.known = false;
-                self.pending_saved = None;
-                if let Some(conn) = &mut self.connection {
-                    conn.database = None;
-                }
-                self.explorer.update(cx, |e, cx| e.set_database(None, cx));
-                self.update_consoles(window, cx);
-            }
-            Event::Database(db) => {
-                self.known = true;
-                if let Some(connection) = &mut self.connection {
-                    connection.database = db.clone();
-                }
-                self.explorer
-                    .update(cx, |e, cx| e.set_database(db.clone(), cx));
-                self.update_consoles(window, cx);
-                if let Some((target, sql, name)) = self.pending_saved.take()
-                    && db.as_ref() == Some(&target)
-                {
-                    self.new_console(sql, Some(name), window, cx);
-                }
-            }
-            Event::NewWindow => open_workspace(false, cx),
-            Event::NewConsole(sql) => self.new_console(sql, None, window, cx),
-            Event::OpenSaved {
-                sql,
-                name,
-                profile_id,
-                database,
-            } => {
-                if self.busy(cx) || !self.may_switch(cx) {
-                    return;
-                }
-                if let Some(conn) = &self.connection
-                    && conn.profile_id == profile_id
-                {
-                    if conn.database == database {
-                        self.new_console(sql, Some(name), window, cx);
-                    } else if let Some(db) = database {
-                        self.pending_saved = Some((db.clone(), sql, name));
-                        self.explorer
-                            .update(cx, |e, cx| e.select_database(db, window, cx));
-                    } else {
-                        self.status =
-                            "Reconnect without a default database to open this query.".into();
-                    }
-                } else {
-                    self.status =
-                        "Connect to the saved query's connection before opening it.".into();
-                    let allowed = !self.busy(cx) && !self.table_dirty(cx);
-                    self.explorer.update(cx, |e, cx| {
-                        e.set_connect_allowed(allowed, cx);
-                        e.manage(window, cx);
-                    });
-                }
-            }
-            Event::OpenTable {
-                database,
-                table,
-                ddl,
-            } => self.open_table(
-                TableSpec {
-                    database,
-                    table,
-                    ddl,
-                    ..Default::default()
-                },
-                None,
-                window,
-                cx,
-            ),
-            Event::Related(spec) => self.open_table(spec, None, window, cx),
-            Event::DockRight(right) => {
-                self.layout.right = right;
-                for tab in &self.tabs {
-                    match tab {
-                        Tab::Table { view, .. } => {
-                            view.update(cx, |v, cx| v.set_dock_right(right, cx))
-                        }
-                        Tab::Sql { view, .. } => {
-                            view.update(cx, |v, cx| v.set_dock_right(right, cx))
-                        }
-                    }
-                }
-                self.schedule_save(cx);
-            }
-            Event::HideExplorer => {
-                self.layout.explorer = false;
-                self.schedule_save(cx);
-            }
-            Event::OutputLayout(show, height) => {
-                self.layout.output = show;
-                self.layout.height = height;
-                self.schedule_save(cx);
-            }
-            Event::Message(message) => {
-                self.status = message;
-            }
-        }
-        let locked = self.tabs.iter().any(|t| t.busy(cx)) || self.editing(cx);
-        let connect_allowed = !self.busy(cx) && !self.table_dirty(cx);
-        self.explorer.update(cx, |e, cx| {
-            e.set_locked(locked, cx);
-            e.set_connect_allowed(connect_allowed, cx);
-        });
-        let explorer_busy = self.explorer.read(cx).busy();
-        let busy_ids: Vec<String> = self
-            .tabs
-            .iter()
-            .filter(|t| t.busy(cx))
-            .map(|t| t.id().to_owned())
-            .collect();
-        for tab in &self.tabs {
-            if let Tab::Sql { doc, view } = tab {
-                let other_busy = explorer_busy || busy_ids.iter().any(|id| id != &doc.id);
-                view.update(cx, |v, cx| v.set_locked(other_busy, cx));
-            }
-        }
-        cx.notify();
-    }
-
-    fn change_connection(
-        &mut self,
-        conn: Option<Connection>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_saved = None;
-        self.connection = conn;
-        self.known = true;
-        self.tabs.retain(|tab| matches!(tab, Tab::Sql { .. }));
-        self.beside = None;
-        if self.active_tab().is_none() {
-            self.active = self.tabs.first().map(|t| t.id().into()).unwrap_or_default();
-        }
-        self.update_consoles(window, cx);
-        if let Some(conn) = &self.connection {
-            self.status = format!("Connected to {}", conn.info.profile_name);
-            if self
-                .pending
-                .as_ref()
-                .is_some_and(|state| state.profile_id == conn.profile_id)
-                && let Some(state) = self.pending.take()
-            {
-                for (id, spec) in state.tables {
-                    self.open_table(spec, Some(id), window, cx);
-                }
-                self.tabs.sort_by_key(|t| {
-                    state
-                        .tab_order
-                        .iter()
-                        .position(|id| id == t.id())
-                        .unwrap_or(usize::MAX)
-                });
-                if self.tabs.iter().any(|t| t.id() == state.active) {
-                    self.active = state.active;
-                }
-            }
-        } else {
-            self.status = "Disconnected".into();
-        }
-    }
-
-    fn update_consoles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            if let Tab::Sql { view, .. } = tab {
-                view.update(cx, |v, cx| {
-                    v.set_connection(self.connection.clone(), window, cx);
-                    v.set_database_known(self.known, cx);
-                });
-            }
-        }
     }
 
     fn new_console(
@@ -556,7 +432,7 @@ impl Workspace {
             &view.read(cx).editor.clone(),
             |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    if this.recover {
+                    if this.recover || this.saves.closing() {
                         this.schedule_save(cx);
                     }
                     cx.notify();
@@ -626,72 +502,8 @@ impl Workspace {
         cx.notify();
     }
 
-    fn persist(&mut self, closing: bool, cx: &App) -> Result<(), String> {
-        let Some(path) = self.session_path.as_ref() else {
-            return Ok(());
-        };
-        let mut session = Session {
-            profile_id: self
-                .connection
-                .as_ref()
-                .map(|c| c.profile_id.clone())
-                .unwrap_or_default(),
-            active: self.active.clone(),
-            recover: self.recover,
-            layout: self.layout.clone(),
-            ..Default::default()
-        };
-        session.tab_order = self.tabs.iter().map(|tab| tab.id().to_owned()).collect();
-        for tab in &self.tabs {
-            match tab {
-                Tab::Sql { doc, view } => session.documents.push(doc.snapshot(
-                    &view.read(cx).editor.read(cx).value(),
-                    self.recover && !closing,
-                )),
-                Tab::Table { id, view } => {
-                    let spec = view.read(cx).spec();
-                    if spec.equality_filters.is_empty() {
-                        session.tables.push((id.clone(), spec));
-                    }
-                }
-            }
-        }
-        if self.connection.is_none()
-            && let Some(pending) = &self.pending
-        {
-            session.profile_id = pending.profile_id.clone();
-            let mut order = pending.tab_order.clone();
-            for id in &session.tab_order {
-                if !order.contains(id) {
-                    order.push(id.clone());
-                }
-            }
-            session.tab_order = order;
-            session.active = pending.active.clone();
-            session.tables = pending.tables.clone();
-        }
-        session.write(path)
-    }
-
-    fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        if self.session_path.is_none() {
-            return;
-        }
-        self.save_task = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
-            let _ = view.update(cx, |this, cx| {
-                if let Err(error) = this.persist(false, cx) {
-                    this.status = error;
-                    cx.notify();
-                }
-            });
-        }));
-    }
-
     fn request_close(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompting {
+        if self.prompting || self.saves.pending() {
             return;
         }
         let targets = || {
@@ -770,197 +582,10 @@ impl Workspace {
             self.schedule_save(cx);
             self.handle(Event::Changed, window, cx);
         } else if !self.busy(cx) {
-            self.save_task = None;
-            match self.persist(true, cx) {
-                Ok(()) => window.remove_window(),
-                Err(e) => {
-                    self.status = format!("Could not save workspace: {e}");
-                    cx.notify();
-                }
-            }
+            self.save_and_close(window, cx);
         }
     }
 }
 
 #[cfg(test)]
-mod ui_tests {
-    use super::*;
-    use gpui_kit::{TestAppContext, base::Root, component::WindowExt, test::TestWindowExt};
-
-    #[gpui_kit::test]
-    fn disconnected_workspace_preserves_the_pending_active_table(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("workspace.json");
-        let mut workspace = None;
-        let handle = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| Workspace::new(false, window, cx));
-            workspace = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let workspace = workspace.unwrap();
-        cx.update_window(handle.into(), |_, _, cx| {
-            workspace.update(cx, |this, cx| {
-                this.session_path = Some(path.clone());
-                this.pending = Some(Session {
-                    profile_id: "profile".into(),
-                    active: "table-1".into(),
-                    tables: vec![(
-                        "table-1".into(),
-                        TableSpec {
-                            database: "app".into(),
-                            table: "users".into(),
-                            ..Default::default()
-                        },
-                    )],
-                    ..Default::default()
-                });
-                this.persist(true, cx).unwrap();
-            });
-        })
-        .unwrap();
-        let restored = Session::load(&path).unwrap();
-        assert_eq!(restored.profile_id, "profile");
-        assert_eq!(restored.active, "table-1");
-        assert_eq!(restored.tables[0].1.table, "users");
-    }
-
-    #[gpui_kit::test]
-    fn selecting_a_console_without_executions_hides_output(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-        let mut workspace = None;
-        let handle = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| Workspace::new(false, window, cx));
-            workspace = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let workspace = workspace.unwrap();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.close_all_dialogs(cx);
-            window.render_frame(cx);
-            window.click("toggle-output", cx);
-            let Tab::Sql { view, .. } = workspace.read(cx).active_tab().unwrap() else {
-                panic!("expected console")
-            };
-            assert!(view.read(cx).output_visible());
-            window.click("workspace-new-console", cx);
-            let Tab::Sql { view, .. } = workspace.read(cx).active_tab().unwrap() else {
-                panic!("expected console")
-            };
-            assert!(!view.read(cx).output_visible());
-            workspace.update(cx, |workspace, cx| {
-                let first = workspace.tabs[0].id().to_owned();
-                workspace.select(first, false, cx);
-            });
-            let Tab::Sql { view, .. } = workspace.read(cx).active_tab().unwrap() else {
-                panic!("expected console")
-            };
-            assert!(!view.read(cx).output_visible());
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn offline_writing_focuses_the_editor_and_preserves_sql_when_hiding_sidebar(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(crate::init);
-        let mut workspace = None;
-        let handle = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| Workspace::new(false, window, cx));
-            workspace = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let workspace = workspace.unwrap();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.close_all_dialogs(cx);
-            window.render_frame(cx);
-            window.click("welcome-write", cx);
-            window.render_frame(cx);
-            window.input("SELECT 1", cx);
-            window.click("toggle-explorer", cx);
-            window.render_frame(cx);
-            assert!(!workspace.read(cx).layout.explorer);
-            assert!(window.find("open").visible());
-            let Tab::Sql { view, .. } = workspace.read(cx).active_tab().unwrap() else {
-                panic!("expected SQL console")
-            };
-            assert_eq!(view.read(cx).editor.read(cx).value().as_ref(), "SELECT 1");
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn tabs_open_after_active_and_can_be_dragged(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-        let mut workspace = None;
-        let handle = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| Workspace::new(false, window, cx));
-            workspace = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let workspace = workspace.unwrap();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.close_all_dialogs(cx);
-            window.render_frame(cx);
-            window.click("workspace-new-console", cx);
-            window.click("workspace-new-console", cx);
-            let ids: Vec<String> = workspace
-                .read(cx)
-                .tabs
-                .iter()
-                .map(|t| t.id().to_owned())
-                .collect();
-            workspace.update(cx, |v, cx| v.select(ids[0].clone(), false, cx));
-            window.render_frame(cx);
-            window.click("workspace-new-console", cx);
-            let ordered: Vec<String> = workspace
-                .read(cx)
-                .tabs
-                .iter()
-                .map(|t| t.id().to_owned())
-                .collect();
-            assert_eq!(ordered[0], ids[0]);
-            assert_eq!(ordered[2], ids[1]);
-            let source = format!("tab-{}", ordered[3]);
-            let target = format!("tab-{}", ordered[0]);
-            window.render_frame(cx);
-            window.drag_to(
-                gpui::SharedString::from(source),
-                gpui::SharedString::from(target),
-                cx,
-            );
-            assert_eq!(workspace.read(cx).tabs[0].id(), ordered[3]);
-            assert_eq!(workspace.read(cx).active, ordered[1]);
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn workspace_opens_and_creates_independent_consoles(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-        let mut workspace = None;
-        let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| Workspace::new(false, window, cx));
-            workspace = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let workspace = workspace.unwrap();
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.close_all_dialogs(cx);
-            window.render_frame(cx);
-            assert!(window.find("workspace-new-console").visible());
-            window.click("workspace-new-console", cx);
-            assert_eq!(workspace.read(cx).tabs.len(), 2);
-            assert_ne!(
-                workspace.read(cx).tabs[0].id(),
-                workspace.read(cx).tabs[1].id()
-            );
-        })
-        .unwrap();
-    }
-}
+mod ui_tests;

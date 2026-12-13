@@ -4,8 +4,8 @@ use harbor_core::{
     table::row_ops::generated,
     transfer::{self, CsvPreview, ExportRequest, ImportRequest, Progress, Tasks},
 };
-use mysql::{Conn, OptsBuilder, prelude::Queryable};
-use std::{collections::HashSet, sync::Mutex, time::Duration};
+
+use std::{sync::Mutex, time::Duration};
 use uuid::Uuid;
 
 pub(super) struct Csv {
@@ -24,25 +24,9 @@ pub(super) struct Csv {
 }
 
 fn mapping_error(meta: &TableMetadata, mappings: &[Option<String>]) -> Option<String> {
-    let mut mapped = HashSet::new();
-    for name in mappings.iter().flatten() {
-        if !mapped.insert(name) {
-            return Some(format!("{name} is mapped more than once."));
-        }
-    }
-    if mapped.is_empty() {
-        return Some("Map at least one destination column.".into());
-    }
-    meta.columns
-        .iter()
-        .find(|col| {
-            !generated(col)
-                && !col.nullable
-                && col.default_value.is_none()
-                && !col.extra.to_ascii_lowercase().contains("auto_increment")
-                && !mapped.contains(&col.name)
-        })
-        .map(|col| format!("Map required column {}.", col.name))
+    transfer::validate_mapping(meta, mappings)
+        .err()
+        .map(|error| format!("{error}."))
 }
 
 impl TableView {
@@ -166,10 +150,10 @@ impl TableView {
         };
         let tasks = Arc::new(Tasks::default());
         let id = Uuid::new_v4().to_string();
-        let job = match tasks.begin(id.clone(), session.options.clone()) {
+        let job = match session.begin_transfer(&tasks, id.clone()) {
             Ok(job) => job,
             Err(e) => {
-                self.error = e;
+                self.error = e.to_string();
                 cx.notify();
                 return;
             }
@@ -212,17 +196,9 @@ impl TableView {
                     }
                 };
                 if let Some(request) = import {
-                    let mut conn = Conn::new(session.options.clone()).map_err(|e| e.to_string())?;
-                    job.attach(&conn);
-                    transfer::import_csv(&mut conn, &request, &job.cancel, update)
+                    job.import(&request, update)
                 } else {
-                    let mut guard = session.lock_connection()?;
-                    job.attach(&guard.conn);
-                    let outcome =
-                        transfer::export_table(&mut guard.conn, &export, &job.cancel, update);
-                    // Keep the session lock until an in-flight cancellation has completed.
-                    drop(job);
-                    outcome
+                    job.export(&export, update)
                 }
             },
             |this, outcome, _, _| {
@@ -258,18 +234,7 @@ impl TableView {
         csv.cancelling = true;
         cx.notify();
         cx.background_spawn(async move {
-            tasks.cancel_with(&id, |options, connection_id| {
-                let timeout = Some(Duration::from_secs(3));
-                let opts = OptsBuilder::from_opts(options)
-                    .db_name(None::<String>)
-                    .init(Vec::<String>::new())
-                    .tcp_connect_timeout(timeout)
-                    .read_timeout(timeout)
-                    .write_timeout(timeout);
-                if let Ok(mut conn) = Conn::new(opts) {
-                    let _ = conn.query_drop(format!("KILL QUERY {connection_id}"));
-                }
-            });
+            tasks.cancel(&id);
         })
         .detach();
     }
@@ -459,9 +424,9 @@ mod database_ui_tests {
     };
     use harbor_core::{
         connection::{ConnectionInfo, DatabaseEngine},
-        table::metadata::TableMetadataCache,
-        workspace_state::{DatabaseSession, SessionConnection},
+        session::DatabaseSession,
     };
+    use mysql::prelude::Queryable;
     use std::time::Duration;
 
     #[gpui_kit::test]
@@ -485,14 +450,7 @@ mod database_ui_tests {
                 databases: vec![db.clone()],
                 selected_database: Some(db.clone()),
             }),
-            session: Arc::new(DatabaseSession {
-                connection: Mutex::new(SessionConnection {
-                    conn,
-                    table_metadata: TableMetadataCache::default(),
-                }),
-                options: options.clone(),
-            }),
-            queries: Arc::default(),
+            session: Arc::new(DatabaseSession::from_options(options.clone()).unwrap()),
             database: Some(db.clone()),
         };
         let directory = tempfile::tempdir().unwrap();

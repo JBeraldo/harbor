@@ -39,4 +39,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p harbor-gpui
+      - name: Start a disposable MySQL instance
+        run: |
+          brew install mysql@8.4
+          bin="$(brew --prefix mysql@8.4)/bin"
+          data="$RUNNER_TEMP/harbor-mysql"
+          "$bin/mysqld" --no-defaults --initialize-insecure --datadir="$data"
+          "$bin/mysqld" --no-defaults --daemonize --datadir="$data" \
+            --bind-address=127.0.0.1 --port=3307 --mysqlx=OFF \
+            --socket="$RUNNER_TEMP/harbor.sock" --log-error="$data/server.log"
+          "$bin/mysql" --no-defaults -h 127.0.0.1 -P 3307 -u root -e 'CREATE DATABASE harbor_test'
+      - run: cargo test --locked -p harbor-gpui -- --include-ignored
+        env:
+          MYSQL_TEST_URL: mysql://root@127.0.0.1:3307/harbor_test

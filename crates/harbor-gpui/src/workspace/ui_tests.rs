@@ -1,0 +1,257 @@
+use super::*;
+use gpui_kit::{TestAppContext, base::Root, component::WindowExt, test::TestWindowExt};
+
+#[gpui_kit::test]
+fn disconnected_workspace_preserves_the_pending_active_table(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let mut workspace = None;
+    let handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(false, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.update_window(handle.into(), |_, _, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session_path = Some(path.clone());
+            this.pending = Some(Session {
+                profile_id: "profile".into(),
+                active: "table-1".into(),
+                tables: vec![(
+                    "table-1".into(),
+                    TableSpec {
+                        database: "app".into(),
+                        table: "users".into(),
+                        ..Default::default()
+                    },
+                )],
+                ..Default::default()
+            });
+            this.snapshot(true, cx).write(&path).unwrap();
+        });
+    })
+    .unwrap();
+    let restored = Session::load(&path).unwrap();
+    assert_eq!(restored.profile_id, "profile");
+    assert_eq!(restored.active, "table-1");
+    assert_eq!(restored.tables[0].1.table, "users");
+}
+
+#[gpui_kit::test]
+fn selecting_a_console_without_executions_hides_output(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut workspace = None;
+    let handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(false, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.close_all_dialogs(cx);
+        window.render_frame(cx);
+        window.click("toggle-output", cx);
+        let Tab::Sql { view, .. } = workspace.read(cx).active_tab().unwrap() else {
+            panic!("expected console")
+        };
+        assert!(view.read(cx).output_visible());
+        window.click("workspace-new-console", cx);
+        let Tab::Sql { view, .. } = workspace.read(cx).active_tab().unwrap() else {
+            panic!("expected console")
+        };
+        assert!(!view.read(cx).output_visible());
+        workspace.update(cx, |workspace, cx| {
+            let first = workspace.tabs[0].id().to_owned();
+            workspace.select(first, false, cx);
+        });
+        let Tab::Sql { view, .. } = workspace.read(cx).active_tab().unwrap() else {
+            panic!("expected console")
+        };
+        assert!(!view.read(cx).output_visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn offline_writing_focuses_the_editor_and_preserves_sql_when_hiding_sidebar(
+    cx: &mut TestAppContext,
+) {
+    cx.update(crate::init);
+    let mut workspace = None;
+    let handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(false, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.close_all_dialogs(cx);
+        window.render_frame(cx);
+        window.click("welcome-write", cx);
+        window.render_frame(cx);
+        window.input("SELECT 1", cx);
+        window.click("toggle-explorer", cx);
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).layout.explorer);
+        assert!(window.find("open").visible());
+        let Tab::Sql { view, .. } = workspace.read(cx).active_tab().unwrap() else {
+            panic!("expected SQL console")
+        };
+        assert_eq!(view.read(cx).editor.read(cx).value().as_ref(), "SELECT 1");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn tabs_open_after_active_and_can_be_dragged(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut workspace = None;
+    let handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(false, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.close_all_dialogs(cx);
+        window.render_frame(cx);
+        window.click("workspace-new-console", cx);
+        window.click("workspace-new-console", cx);
+        let ids: Vec<String> = workspace
+            .read(cx)
+            .tabs
+            .iter()
+            .map(|t| t.id().to_owned())
+            .collect();
+        workspace.update(cx, |v, cx| v.select(ids[0].clone(), false, cx));
+        window.render_frame(cx);
+        window.click("workspace-new-console", cx);
+        let ordered: Vec<String> = workspace
+            .read(cx)
+            .tabs
+            .iter()
+            .map(|t| t.id().to_owned())
+            .collect();
+        assert_eq!(ordered[0], ids[0]);
+        assert_eq!(ordered[2], ids[1]);
+        let source = format!("tab-{}", ordered[3]);
+        let target = format!("tab-{}", ordered[0]);
+        window.render_frame(cx);
+        window.drag_to(
+            gpui::SharedString::from(source),
+            gpui::SharedString::from(target),
+            cx,
+        );
+        assert_eq!(workspace.read(cx).tabs[0].id(), ordered[3]);
+        assert_eq!(workspace.read(cx).active, ordered[1]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn workspace_opens_and_creates_independent_consoles(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut workspace = None;
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(false, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.close_all_dialogs(cx);
+        window.render_frame(cx);
+        assert!(window.find("workspace-new-console").visible());
+        window.click("workspace-new-console", cx);
+        assert_eq!(workspace.read(cx).tabs.len(), 2);
+        assert_ne!(
+            workspace.read(cx).tabs[0].id(),
+            workspace.read(cx).tabs[1].id()
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn recovery_writes_drafts_and_rolls_back_a_failed_setting_change(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestAppContextExt;
+    use std::time::Duration;
+    cx.update(crate::init);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let mut workspace = None;
+    let handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(false, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.close_all_dialogs(cx);
+        workspace.update(cx, |this, cx| {
+            this.session_path = Some(path.clone());
+            let Tab::Sql { view, .. } = this.active_tab().unwrap() else {
+                panic!("expected console")
+            };
+            view.read(cx)
+                .editor
+                .clone()
+                .update(cx, |editor, cx| editor.set_value("SELECT 42", window, cx));
+            this.toggle_drafts(cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        !workspace.read(cx).saves.pending()
+    })
+    .await;
+    assert_eq!(
+        Session::load(&path).unwrap().documents[0].draft.as_deref(),
+        Some("SELECT 42")
+    );
+
+    // A file cannot serve as the parent directory of another file.
+    cx.update(|cx| {
+        workspace.update(cx, |this, cx| {
+            this.session_path = Some(path.join("invalid"));
+            this.toggle_drafts(cx);
+        })
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        !workspace.read(cx).saves.pending()
+    })
+    .await;
+    cx.update(|cx| {
+        assert!(workspace.read(cx).recover);
+        assert!(
+            workspace
+                .read(cx)
+                .status
+                .contains("Could not update recovery settings")
+        );
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        workspace.update(cx, |this, cx| this.save_and_close(window, cx));
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        !workspace.read(cx).saves.pending()
+    })
+    .await;
+    cx.update(|cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .status
+                .contains("Could not save workspace")
+        );
+        assert!(!workspace.read(cx).prompting);
+    });
+}

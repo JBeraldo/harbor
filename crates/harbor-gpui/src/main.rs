@@ -11,10 +11,7 @@ use gpui_kit::{
     App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowOptions, prelude::*, px, size, transparent_black,
 };
-use harbor_core::{
-    connection::ConnectionInfo, database::EqualityFilter, query::control::Queries,
-    workspace_state::DatabaseSession,
-};
+use harbor_core::{connection::ConnectionInfo, database::EqualityFilter, session::DatabaseSession};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 use workspace::Workspace;
@@ -24,7 +21,6 @@ pub struct Connection {
     pub profile_id: String,
     pub info: Arc<ConnectionInfo>,
     pub session: Arc<DatabaseSession>,
-    pub queries: Arc<Queries>,
     pub database: Option<String>,
 }
 
@@ -136,6 +132,8 @@ fn init(cx: &mut App) {
     gpui_kit::init(cx);
     appearance::init(cx);
     workspace::bind_keys(cx);
+    #[cfg(target_os = "macos")]
+    workspace::set_macos_menus(cx);
 }
 
 fn main() {

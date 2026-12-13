@@ -19,7 +19,7 @@ use harbor_core::{
     transfer::export_query_result,
 };
 pub use inspector::{CloseInspector, EditInspector, Inspector};
-use mysql::prelude::Queryable;
+
 use std::{rc::Rc, sync::Arc, time::Instant};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -100,6 +100,7 @@ pub struct Console {
     pub(crate) panel: Option<Panel>,
     search: Entity<InputState>,
     save_name: Entity<InputState>,
+    history_store: QueryHistoryStore,
     history: Vec<String>,
     saved: Vec<SavedQuery>,
     warning: Option<String>,
@@ -164,6 +165,7 @@ impl Console {
             panel: None,
             search,
             save_name,
+            history_store: Self::history_store(),
             history: Vec::new(),
             saved: Vec::new(),
             warning: None,
@@ -250,7 +252,7 @@ impl Console {
     }
 
     fn refresh_completions(&self, cx: &mut Context<Self>) {
-        self.completions.0.borrow_mut().clear();
+        self.completions.0.replace(Arc::default());
         let Some(connection) = self.connection.clone() else {
             return;
         };
@@ -260,15 +262,7 @@ impl Console {
         let session = connection.session;
         let current = Arc::downgrade(&session);
         let database = db.clone();
-        let task=cx.background_spawn(async move {
-            let mut connection=session.lock_connection()?;
-            let rows:Vec<(String,String)>=connection.conn.exec(
-                "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION",
-                (database,)).map_err(|e|e.to_string())?;
-            let mut schema=sql::Schema::new();
-            for (table,name) in rows {schema.entry(table).or_default().push(name);}
-            Ok::<_,String>(schema)
-        });
+        let task = cx.background_spawn(async move { session.completions(&database) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -388,17 +382,15 @@ mod database_ui_tests {
     };
     use harbor_core::{
         connection::{ConnectionInfo, DatabaseEngine},
-        table::metadata::TableMetadataCache,
-        workspace_state::{DatabaseSession, SessionConnection},
+        session::DatabaseSession,
     };
-    use std::{sync::Mutex, time::Duration};
+    use std::time::Duration;
 
     #[gpui_kit::test]
     #[ignore = "requires MYSQL_TEST_URL pointing to a disposable MySQL or MariaDB database"]
     async fn run_button_executes_query_and_displays_results(cx: &mut TestAppContext) {
         let url = std::env::var("MYSQL_TEST_URL").unwrap();
         let options = mysql::Opts::from_url(&url).unwrap();
-        let conn = mysql::Conn::new(options.clone()).unwrap();
         let database = options.get_db_name().map(str::to_owned);
         let connection = Connection {
             profile_id: "integration".into(),
@@ -410,14 +402,7 @@ mod database_ui_tests {
                 databases: database.iter().cloned().collect(),
                 selected_database: database.clone(),
             }),
-            session: Arc::new(DatabaseSession {
-                connection: Mutex::new(SessionConnection {
-                    conn,
-                    table_metadata: TableMetadataCache::default(),
-                }),
-                options,
-            }),
-            queries: Arc::default(),
+            session: Arc::new(DatabaseSession::from_options(options.clone()).unwrap()),
             database,
         };
         cx.update(crate::init);
@@ -429,7 +414,11 @@ mod database_ui_tests {
             Root::new(view, window, cx)
         });
         let console = console.unwrap();
+        let dir = tempfile::tempdir().unwrap();
         cx.update_window(handle.into(), |_, window, cx| {
+            console.update(cx, |this, _| {
+                this.history_store = QueryHistoryStore::new(dir.path().join("history.json"));
+            });
             window.render_frame(cx);
             window.click("run-sql", cx);
         })

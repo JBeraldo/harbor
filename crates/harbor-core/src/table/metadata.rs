@@ -1,3 +1,4 @@
+use crate::error::DatabaseError;
 use crate::sql::quote_identifier;
 use mysql::prelude::Queryable;
 use mysql::{Conn, Params, Row};
@@ -44,7 +45,7 @@ pub struct TableMetadata {
 }
 
 #[derive(Default)]
-pub struct TableMetadataCache {
+pub(crate) struct TableMetadataCache {
     // Browsing adjacent pages usually touches one table. Keep its snapshot briefly
     // so external DDL is picked up without retaining metadata for every open tab.
     recent: Option<(String, String, Instant, TableMetadata)>,
@@ -57,7 +58,7 @@ impl TableMetadataCache {
         database: &str,
         table: &str,
         refresh: bool,
-    ) -> Result<(&TableMetadata, bool), String> {
+    ) -> Result<&TableMetadata, DatabaseError> {
         let reload = refresh
             || self.recent.as_ref().is_none_or(|(db, name, loaded, _)| {
                 db != database || name != table || loaded.elapsed() >= Duration::from_secs(30)
@@ -74,7 +75,7 @@ impl TableMetadataCache {
         }
         self.recent
             .as_ref()
-            .map(|(_, _, _, metadata)| (metadata, reload))
+            .map(|(_, _, _, metadata)| metadata)
             .ok_or_else(|| "Table metadata is unavailable".into())
     }
 
@@ -83,11 +84,11 @@ impl TableMetadataCache {
     }
 }
 
-pub fn load_metadata(
+pub(crate) fn load_metadata(
     conn: &mut Conn,
     database: &str,
     table: &str,
-) -> Result<TableMetadata, String> {
+) -> Result<TableMetadata, DatabaseError> {
     let mut tables = load_tables_metadata(conn, database, Some(table))?;
     tables
         .remove(table)
@@ -95,10 +96,10 @@ pub fn load_metadata(
         .ok_or_else(|| "Table no longer exists or is not accessible".into())
 }
 
-pub fn load_schema_metadata(
+pub(crate) fn load_schema_metadata(
     conn: &mut Conn,
     database: &str,
-) -> Result<BTreeMap<String, TableMetadata>, String> {
+) -> Result<BTreeMap<String, TableMetadata>, DatabaseError> {
     load_tables_metadata(conn, database, None)
 }
 
@@ -106,7 +107,7 @@ fn load_tables_metadata(
     conn: &mut Conn,
     database: &str,
     table: Option<&str>,
-) -> Result<BTreeMap<String, TableMetadata>, String> {
+) -> Result<BTreeMap<String, TableMetadata>, DatabaseError> {
     let (params, table_filter): (Params, _) = match table {
         Some(table) => ((database, table).into(), " AND TABLE_NAME = ?"),
         None => ((database,).into(), ""),
@@ -118,38 +119,36 @@ fn load_tables_metadata(
           WHERE t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
           AND t.TABLE_TYPE = 'BASE TABLE')"
     };
-    let column_rows = conn
-        .exec_map(
-            format!(
-                "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, \
+    let column_rows = conn.exec_map(
+        format!(
+            "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, \
                         VERSION() LIKE '%MariaDB%' \
                  FROM information_schema.COLUMNS AS c WHERE TABLE_SCHEMA = ?{column_filter} \
                  ORDER BY TABLE_NAME, ORDINAL_POSITION"
-            ),
-            &params,
-            |(table, name, column_type, nullable, default_value, extra, mariadb): (
-                String,
-                String,
-                String,
-                String,
-                Option<String>,
-                String,
-                bool,
-            )| {
-                (
-                    table,
-                    ColumnInfo {
-                        name,
-                        column_type,
-                        nullable: nullable == "YES",
-                        default_value,
-                        extra,
-                    },
-                    mariadb,
-                )
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        ),
+        &params,
+        |(table, name, column_type, nullable, default_value, extra, mariadb): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            bool,
+        )| {
+            (
+                table,
+                ColumnInfo {
+                    name,
+                    column_type,
+                    nullable: nullable == "YES",
+                    default_value,
+                    extra,
+                },
+                mariadb,
+            )
+        },
+    )?;
     let mut tables = BTreeMap::<String, TableMetadata>::new();
     let mut has_mariadb_longtext = false;
     for (table, column, mariadb) in column_rows {
@@ -169,8 +168,7 @@ fn load_tables_metadata(
                      AND LEVEL = 'Column'"
                 ),
                 &params,
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
         for (table, name, clause) in checks {
             if is_json_check(&clause, &name)
                 && let Some(metadata) = tables.get_mut(&table)
@@ -192,8 +190,7 @@ fn load_tables_metadata(
                  ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX"
             ),
             &params,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
     for row in index_rows {
         let table: String = row.get(0).unwrap_or_default();
         let Some(metadata) = tables.get_mut(&table) else {
@@ -265,8 +262,7 @@ fn load_tables_metadata(
                 });
             }
         },
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     Ok(tables)
 }
 
@@ -549,31 +545,29 @@ pub struct IndexColumnDetails {
     pub direction: Option<String>,
 }
 
-pub fn load_table_details(
+pub(crate) fn load_table_details(
     conn: &mut Conn,
     database: &str,
     table: &str,
-) -> Result<TableDetails, String> {
+) -> Result<TableDetails, DatabaseError> {
     let row: Option<Row> = conn.exec_first(
         "SELECT ENGINE, TABLE_COLLATION, CAST(AUTO_INCREMENT AS CHAR), ROW_FORMAT, CREATE_OPTIONS \
          FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE = 'BASE TABLE'",
         (database, table),
-    ).map_err(|error| error.to_string())?;
+    )?;
     let row = row.ok_or_else(|| "Table no longer exists or is not accessible".to_owned())?;
     let foreign_key_rules = conn.exec_map(
         "SELECT CONSTRAINT_NAME, UPDATE_RULE, DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS \
          WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?",
         (database, table),
         |(name, update_rule, delete_rule): (String, String, String)| (name, ForeignKeyRules { update_rule, delete_rule }),
-    ).map_err(|error| error.to_string())?.into_iter().collect();
-    let index_rows: Vec<Row> = conn
-        .exec(
-            "SELECT INDEX_NAME, INDEX_TYPE, INDEX_COMMENT, COLUMN_NAME, SUB_PART, COLLATION \
+    )?.into_iter().collect();
+    let index_rows: Vec<Row> = conn.exec(
+        "SELECT INDEX_NAME, INDEX_TYPE, INDEX_COMMENT, COLUMN_NAME, SUB_PART, COLLATION \
          FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
          ORDER BY INDEX_NAME, SEQ_IN_INDEX",
-            (database, table),
-        )
-        .map_err(|error| error.to_string())?;
+        (database, table),
+    )?;
     let mut index_details = BTreeMap::<String, IndexDetails>::new();
     for row in index_rows {
         let name: String = row.get(0).unwrap_or_default();

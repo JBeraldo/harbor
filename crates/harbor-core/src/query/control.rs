@@ -1,3 +1,4 @@
+use crate::error::DatabaseError;
 use mysql::prelude::Queryable;
 use mysql::{Conn, Opts, OptsBuilder};
 use std::sync::{Arc, Condvar, Mutex};
@@ -33,24 +34,28 @@ pub struct Job {
     worker: Option<JoinHandle<()>>,
 }
 
+pub(crate) fn kill_query(options: Opts, connection_id: u32) -> Result<(), String> {
+    // This connection never waits for the console's connection mutex.
+    let options = OptsBuilder::from_opts(options)
+        .db_name(None::<String>)
+        .init(Vec::<String>::new())
+        .tcp_connect_timeout(Some(Duration::from_secs(3)))
+        .read_timeout(Some(Duration::from_secs(3)))
+        .write_timeout(Some(Duration::from_secs(3)));
+    let mut control = Conn::new(options).map_err(|error| error.to_string())?;
+    control
+        .query_drop(format!("KILL QUERY {connection_id}"))
+        .map_err(|error| error.to_string())
+}
+
 impl Queries {
-    pub fn begin(self: &Arc<Self>, id: String, options: Opts) -> Result<Job, String> {
+    pub fn begin(self: &Arc<Self>, id: String, options: Opts) -> Result<Job, DatabaseError> {
         let timeout = options
             .get_read_timeout()
             .copied()
             .unwrap_or(Duration::from_secs(30));
         self.begin_with(id, timeout, move |connection_id| {
-            // This connection never waits for the console's connection mutex.
-            let options = OptsBuilder::from_opts(options.clone())
-                .db_name(None::<String>)
-                .init(Vec::<String>::new())
-                .tcp_connect_timeout(Some(Duration::from_secs(3)))
-                .read_timeout(Some(Duration::from_secs(3)))
-                .write_timeout(Some(Duration::from_secs(3)));
-            let mut control = Conn::new(options).map_err(|error| error.to_string())?;
-            control
-                .query_drop(format!("KILL QUERY {connection_id}"))
-                .map_err(|error| error.to_string())
+            kill_query(options.clone(), connection_id)
         })
     }
 
@@ -59,10 +64,10 @@ impl Queries {
         id: String,
         timeout: Duration,
         kill: impl Fn(u32) -> Result<(), String> + Send + 'static,
-    ) -> Result<Job, String> {
+    ) -> Result<Job, DatabaseError> {
         let mut active = self.active.lock().map_err(|error| error.to_string())?;
         if active.is_some() {
-            return Err("Another console query is running".into());
+            return Err(DatabaseError::Busy);
         }
         let running = Arc::new(Running {
             state: Mutex::default(),
@@ -95,21 +100,21 @@ impl Queries {
 }
 
 impl Job {
-    pub fn attach(&self, connection_id: u32) -> Result<(), String> {
+    pub fn attach(&self, connection_id: u32) -> Result<(), DatabaseError> {
         let mut progress = self
             .running
             .state
             .lock()
             .map_err(|error| error.to_string())?;
         if let Some(reason) = progress.reason {
-            return Err(message(reason).into());
+            return Err(reason.into());
         }
         progress.connection_id = Some(connection_id);
         self.running.wake.notify_all();
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<(), String> {
+    pub fn finish(mut self) -> Result<(), DatabaseError> {
         let reason = {
             let mut progress = self
                 .running
@@ -121,7 +126,7 @@ impl Job {
             progress.reason
         };
         self.stop_worker();
-        reason.map_or(Ok(()), |reason| Err(message(reason).into()))
+        reason.map_or(Ok(()), |reason| Err(reason.into()))
     }
 
     fn stop_worker(&mut self) {
@@ -150,13 +155,11 @@ impl Drop for Job {
     }
 }
 
-fn message(reason: StopReason) -> &'static str {
-    match reason {
-        StopReason::Cancelled => {
-            "Query cancelled. Earlier statements in a batch may already have completed."
-        }
-        StopReason::Timeout => {
-            "Query exceeded the configured timeout. Earlier statements in a batch may already have completed."
+impl From<StopReason> for DatabaseError {
+    fn from(reason: StopReason) -> Self {
+        match reason {
+            StopReason::Cancelled => Self::Cancelled,
+            StopReason::Timeout => Self::Timeout,
         }
     }
 }
@@ -224,7 +227,7 @@ mod tests {
         assert!(receive.try_recv().is_err());
         queries.cancel("first").unwrap();
         assert_eq!(receive.recv_timeout(Duration::from_secs(1)).unwrap(), 42);
-        assert!(job.finish().unwrap_err().contains("cancelled"));
+        assert!(matches!(job.finish(), Err(DatabaseError::Cancelled)));
     }
 
     #[test]
@@ -239,7 +242,7 @@ mod tests {
             .unwrap();
         job.attach(7).unwrap();
         assert_eq!(receive.recv_timeout(Duration::from_secs(1)).unwrap(), 7);
-        assert!(job.finish().unwrap_err().contains("timeout"));
+        assert!(matches!(job.finish(), Err(DatabaseError::Timeout)));
     }
 
     #[test]

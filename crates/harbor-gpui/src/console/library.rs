@@ -85,8 +85,8 @@ impl Console {
         }
         self.library_busy = true;
         self.warning = None;
+        let store = self.history_store.clone();
         let task = cx.background_spawn(async move {
-            let store = Self::history_store();
             if clear {
                 store.clear()?;
             }

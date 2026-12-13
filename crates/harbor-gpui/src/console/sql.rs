@@ -4,9 +4,9 @@ use gpui_kit::{
     App, Task, Window,
     component::input::{CompletionProvider, Rope},
 };
-use harbor_core::connection::DatabaseEngine;
+use harbor_core::{connection::DatabaseEngine, session::CompletionSchema};
 use lsp_types::{CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse};
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 fn tokens(sql: &str, escapes: bool) -> Result<Vec<&str>, &'static str> {
     let s = sql.as_bytes();
@@ -134,10 +134,8 @@ pub fn format(sql: &str, engine: Option<&DatabaseEngine>) -> String {
     )
 }
 
-pub type Schema = BTreeMap<String, Vec<String>>;
-
 #[derive(Default)]
-pub struct Completions(pub RefCell<Schema>);
+pub struct Completions(pub RefCell<Arc<CompletionSchema>>);
 
 const KEYWORDS: &str = "SELECT FROM WHERE GROUP BY HAVING ORDER LIMIT OFFSET JOIN LEFT RIGHT INNER OUTER CROSS AS ON WITH UNION ALL DISTINCT AND OR NOT IN EXISTS IS NULL IFNULL COALESCE CASE WHEN THEN ELSE END ASC DESC LIKE BETWEEN COUNT MAX MIN SUM AVG NOW INSERT INTO VALUES SET UPDATE DELETE CREATE DATABASE TABLE INDEX VIEW DROP ALTER SHOW DESCRIBE EXPLAIN USE BEGIN START TRANSACTION COMMIT ROLLBACK RETURNING";
 
@@ -264,9 +262,7 @@ mod tests {
     #[test]
     fn completion_uses_qualified_table() {
         let completions = Completions::default();
-        completions
-            .0
-            .borrow_mut()
+        Arc::make_mut(&mut completions.0.borrow_mut())
             .insert("first".into(), vec!["name".into(), "tenant".into()]);
         let labels = completions
             .items("SELECT first.")

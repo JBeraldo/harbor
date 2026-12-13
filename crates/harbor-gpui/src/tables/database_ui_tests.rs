@@ -6,11 +6,10 @@ use gpui_kit::{
 };
 use harbor_core::{
     connection::{ConnectionInfo, DatabaseEngine},
-    table::metadata::TableMetadataCache,
-    workspace_state::DatabaseSession,
+    session::DatabaseSession,
 };
 use mysql::prelude::Queryable;
-use std::{sync::Mutex, time::Duration};
+use std::time::Duration;
 
 async fn open_table(
     cx: &mut TestAppContext,
@@ -49,14 +48,7 @@ async fn open_table(
             databases: vec![database.clone()],
             selected_database: Some(database.clone()),
         }),
-        session: Arc::new(DatabaseSession {
-            connection: Mutex::new(SessionConnection {
-                conn,
-                table_metadata: TableMetadataCache::default(),
-            }),
-            options: options.clone(),
-        }),
-        queries: Arc::default(),
+        session: Arc::new(DatabaseSession::from_options(options.clone()).unwrap()),
         database: Some(database.clone()),
     };
     cx.update(crate::init);

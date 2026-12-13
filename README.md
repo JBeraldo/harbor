@@ -59,6 +59,18 @@ the query again.
 - [harbor-gpui](crates/harbor-gpui/) implements the native desktop interface.
 - [UI development guides](docs/gpui/) cover GPUI fundamentals and how Harbor uses GPUI Kit.
 
+GPUI schedules database work on its background executor through
+[DatabaseSession](crates/harbor-core/src/session.rs). Console queries,
+table reads, and table exports share the interactive connection so they
+see the same transaction and session variables. Grid writes and CSV imports
+use isolated connections. Cancellation uses a separate control connection.
+
+[Catalog reads](crates/harbor-core/src/session/catalog.rs) can use one
+additional connection per session. Profiles with startup SQL use the
+interactive connection for these reads, as do servers that refuse another
+connection. Consoles share a completion snapshot for up to 30 seconds.
+Running a SQL batch invalidates it for the next request.
+
 Run the workspace tests without a database server.
 
 ```sh

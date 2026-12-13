@@ -1,6 +1,6 @@
 use super::mermaid::{self, Schema, Selection};
 use super::*;
-use harbor_core::table::metadata::load_schema_metadata;
+
 use std::{cell::Cell, rc::Rc};
 
 pub(super) fn open(
@@ -175,10 +175,7 @@ impl Diagram {
         })
         .detach();
         let target = db.clone();
-        let task = cx.background_spawn(async move {
-            let mut live = connection.session.lock_connection()?;
-            load_schema_metadata(&mut live.conn, &target)
-        });
+        let task = cx.background_spawn(async move { connection.session.schema_metadata(&target) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {

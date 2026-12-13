@@ -3435,6 +3435,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "thiserror 2.0.21",
  "uuid",
 ]
 
@@ -3443,13 +3444,11 @@ name = "harbor-gpui"
 version = "0.3.0"
 dependencies = [
  "chrono",
- "csv",
  "dirs 6.0.0",
  "gpui-kit",
  "harbor-core",
  "lsp-types",
  "mysql",
- "regex",
  "rfd",
  "serde",
  "serde_json",

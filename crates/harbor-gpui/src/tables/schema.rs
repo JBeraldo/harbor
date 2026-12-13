@@ -308,33 +308,19 @@ impl TableView {
             "Loading structure…",
             w,
             cx,
-            move || {
-                let mut guard = session.lock_connection()?;
-                let SessionConnection {
-                    conn,
-                    table_metadata,
-                } = &mut *guard;
-                let metadata = table_metadata
-                    .get(conn, &spec.database, &spec.table, true)?
-                    .0
-                    .clone();
-                Ok((
-                    metadata,
-                    metadata::load_table_details(conn, &spec.database, &spec.table),
-                ))
-            },
-            |this, (meta, details), _, cx| {
+            move || session.table_structure(&spec.database, &spec.table),
+            |this, structure, _, cx| {
                 this.cursors.clear();
                 // The previous grid may have a different schema. Load a fresh page on return.
                 this.data = None;
                 this.grid = None;
                 this.inspection = None;
-                this.metadata = Some(meta);
+                this.metadata = Some(structure.metadata);
                 if let Some(schema) = &mut this.schema {
-                    schema.details = match details {
+                    schema.details = match structure.details {
                         Ok(d) => Some(d),
                         Err(e) => {
-                            this.error = e;
+                            this.error = e.to_string();
                             None
                         }
                     };

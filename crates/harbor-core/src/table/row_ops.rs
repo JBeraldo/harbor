@@ -1,4 +1,5 @@
 use crate::database::{CellUpdate, SqlValue, hash_row};
+use crate::error::DatabaseError;
 use crate::sql::quote_identifier;
 use crate::table::metadata::{ColumnInfo, TableMetadata, load_metadata};
 use mysql::prelude::Queryable;
@@ -21,7 +22,7 @@ pub struct InsertRow {
     pub source: Option<RowIdentity>,
 }
 
-pub struct InsertPlan {
+pub(crate) struct InsertPlan {
     pub sql: String,
     pub parameters: Vec<Value>,
 }
@@ -31,7 +32,7 @@ pub fn generated(column: &ColumnInfo) -> bool {
     extra.contains("VIRTUAL GENERATED") || extra.contains("STORED GENERATED")
 }
 
-pub fn insert_plan(
+pub(crate) fn insert_plan(
     database: &str,
     table: &str,
     metadata: &TableMetadata,
@@ -135,7 +136,7 @@ pub fn insert_plan(
 }
 
 // Validate before MySQL conversion, keeping integer/decimal text lossless.
-pub fn input_value(column: &ColumnInfo, text: Option<&str>) -> Result<Value, String> {
+pub(crate) fn input_value(column: &ColumnInfo, text: Option<&str>) -> Result<Value, String> {
     let Some(text) = text else {
         return if column.nullable {
             Ok(Value::NULL)
@@ -370,7 +371,7 @@ pub struct FullCell {
     pub json: bool,
 }
 
-pub fn full_cell(conn: &mut Conn, request: &CellRequest) -> Result<FullCell, String> {
+pub(crate) fn full_cell(conn: &mut Conn, request: &CellRequest) -> Result<FullCell, DatabaseError> {
     let metadata = load_metadata(conn, &request.database, &request.table)?;
     let column = metadata
         .columns
@@ -386,7 +387,9 @@ pub fn full_cell(conn: &mut Conn, request: &CellRequest) -> Result<FullCell, Str
         || primary.columns.len() != request.source.keys.len()
         || request.source.keys.is_empty()
     {
-        return Err("Row identity changed; refresh the table".into());
+        return Err(DatabaseError::Conflict(
+            "Row identity changed; refresh the table",
+        ));
     }
     let predicates = primary
         .columns
@@ -408,11 +411,12 @@ pub fn full_cell(conn: &mut Conn, request: &CellRequest) -> Result<FullCell, Str
                 .iter()
                 .map(SqlValue::to_mysql)
                 .collect::<Result<Vec<_>, _>>()?,
-        )
-        .map_err(|e| e.to_string())?
-        .ok_or("The row no longer exists")?;
+        )?
+        .ok_or(DatabaseError::Conflict("The row no longer exists"))?;
     if hash_row(&row) != request.source.version {
-        return Err("The row changed; refresh the table before inspecting it".into());
+        return Err(DatabaseError::Conflict(
+            "The row changed; refresh the table before inspecting it",
+        ));
     }
     let index = row
         .columns_ref()
@@ -440,7 +444,7 @@ pub fn full_cell(conn: &mut Conn, request: &CellRequest) -> Result<FullCell, Str
     })
 }
 
-pub fn full_text(value: &Value) -> Result<Option<String>, String> {
+pub(crate) fn full_text(value: &Value) -> Result<Option<String>, String> {
     match value {
         Value::NULL => Ok(None),
         Value::Bytes(bytes) => String::from_utf8(bytes.clone())

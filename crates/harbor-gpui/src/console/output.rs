@@ -1,29 +1,9 @@
 use super::*;
-use harbor_core::query::control::Job;
+use harbor_core::{error::DatabaseError, session::QueryResponse};
 
-struct Response {
-    batch: QueryBatch,
-    database: Result<Option<String>, String>,
-}
-
-fn execute(
-    session: &harbor_core::workspace_state::DatabaseSession,
-    job: Job,
-    sql: &str,
-) -> Result<Response, String> {
-    let mut connection = session.lock_connection()?;
-    let batch = connection.execute(job, sql)?;
-    // Statements preceding a batch error may already have changed the active schema.
-    let database = connection
-        .conn
-        .query_first::<Option<String>, _>("SELECT DATABASE()")
-        .map_err(|e| e.to_string())
-        .and_then(|db| db.ok_or_else(|| "The server did not return the current database".into()));
-    Ok(Response { batch, database })
-}
-
-fn message(batch: &QueryBatch) -> String {
-    let mut parts: Vec<String> = batch.error.iter().cloned().collect();
+fn message(batch: &QueryBatch, warning: Option<String>) -> String {
+    let mut parts: Vec<String> = batch.error.iter().map(ToString::to_string).collect();
+    parts.extend(warning);
     for (i, result) in batch.results.iter().enumerate() {
         parts.push(if result.columns.is_empty() {
             format!(
@@ -62,12 +42,9 @@ impl Console {
             return;
         };
         let id = Uuid::new_v4().to_string();
-        let job = match connection
-            .queries
-            .begin(id.clone(), connection.session.options.clone())
-        {
+        let job = match connection.session.begin_query(id.clone()) {
             Ok(job) => job,
-            Err(e) => return self.warn(e, cx),
+            Err(e) => return self.warn(e.to_string(), cx),
         };
         let mut context = connection.info.profile_name.clone();
         if let Some(db) = connection.database {
@@ -90,10 +67,11 @@ impl Console {
         cx.emit(Event::Message("Running query…".into()));
         cx.emit(Event::Changed);
         cx.notify();
+        let store = self.history_store.clone();
         let task = cx.background_spawn(async move {
-            let history = Self::history_store().record(sql.clone());
+            let history = store.record(sql.clone());
             let start = Instant::now();
-            let response = execute(&connection.session, job, &sql);
+            let response = job.execute(&sql);
             (history, response, start.elapsed().as_millis())
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -115,7 +93,7 @@ impl Console {
 
     fn finished(
         &mut self,
-        response: Result<Response, String>,
+        response: Result<QueryResponse, DatabaseError>,
         duration: u128,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -127,31 +105,25 @@ impl Console {
         self.show_grid = false;
         match response {
             Err(error) => {
-                execution.message = error;
+                execution.message = error.to_string();
                 execution.failed = true;
             }
-            Ok(Response {
-                mut batch,
-                database,
-            }) => {
-                match database {
+            Ok(QueryResponse { batch, database }) => {
+                let warning = match database {
                     Ok(db) => {
                         if self.connection.as_ref().is_some_and(|c| c.database != db) {
                             cx.emit(Event::Database(db));
                         }
+                        None
                     }
                     Err(error) => {
                         self.database_known = false;
                         cx.emit(Event::DatabaseUnknown);
-                        let warning = format!("Could not determine the current database: {error}");
-                        batch.error = Some(match batch.error {
-                            Some(e) => format!("{e} · {warning}"),
-                            None => warning,
-                        });
+                        Some(format!("Could not determine the current database: {error}"))
                     }
-                }
-                execution.message = message(&batch);
-                execution.failed = batch.error.is_some();
+                };
+                execution.failed = batch.error.is_some() || warning.is_some();
+                execution.message = message(&batch, warning);
                 if !batch.results.is_empty() {
                     self.results = None;
                     self.inspector = None;
@@ -196,7 +168,7 @@ impl Console {
 
     pub(super) fn cancel(&mut self, cx: &mut Context<Self>) {
         if let (Some(connection), Some(id)) = (&self.connection, &self.running) {
-            match connection.queries.cancel(id) {
+            match connection.session.cancel_query(id) {
                 Ok(()) => self.cancelling = true,
                 Err(e) => self.warn(format!("Could not cancel query: {e}"), cx),
             }

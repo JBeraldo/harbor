@@ -22,7 +22,7 @@ pub struct ConnectionInfo {
     pub selected_database: Option<String>,
 }
 
-pub fn connection_options(
+pub(crate) fn connection_options(
     profile: &ConnectionProfile,
     password: &str,
 ) -> Result<mysql::Opts, String> {
@@ -70,26 +70,22 @@ pub fn connection_options(
     Ok(options.into())
 }
 
-pub fn open_connection(
+pub(crate) fn open_connection(
     profile: &ConnectionProfile,
     options: mysql::Opts,
-) -> Result<(Conn, ConnectionInfo), String> {
-    let mut connection = Conn::new(options).map_err(|error| error.to_string())?;
+) -> Result<(Conn, ConnectionInfo), crate::error::DatabaseError> {
+    let mut connection = Conn::new(options)?;
     let version: String = connection
-        .query_first("SELECT VERSION()")
-        .map_err(|error| error.to_string())?
+        .query_first("SELECT VERSION()")?
         .ok_or("The server did not return its version")?;
     let engine = if version.contains("MariaDB") {
         DatabaseEngine::MariaDb
     } else {
         DatabaseEngine::MySql
     };
-    let databases: Vec<String> = connection
-        .query("SHOW DATABASES")
-        .map_err(|error| error.to_string())?;
+    let databases: Vec<String> = connection.query("SHOW DATABASES")?;
     let selected_database = connection
-        .query_first::<Option<String>, _>("SELECT DATABASE()")
-        .map_err(|error| error.to_string())?
+        .query_first::<Option<String>, _>("SELECT DATABASE()")?
         .ok_or("The server did not return the current database")?;
 
     Ok((

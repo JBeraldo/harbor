@@ -1,2 +1,2 @@
-pub mod control;
+pub(crate) mod control;
 pub mod history;

@@ -29,9 +29,9 @@ use gpui_kit::{
     px, relative,
 };
 use harbor_core::{
-    database::{self, EqualityFilter, PageCursor, QueryResults, SqlValue, TablePageQuery},
-    table::metadata::{self, TableMetadata},
-    workspace_state::SessionConnection,
+    database::{EqualityFilter, PageCursor, QueryResults, SqlValue, TablePageQuery},
+    error::DatabaseError,
+    table::metadata::TableMetadata,
 };
 use schema::Schema;
 use std::{collections::BTreeMap, sync::Arc};
@@ -166,7 +166,7 @@ impl TableView {
         status: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
-        task: impl FnOnce() -> Result<T, String> + Send + 'static,
+        task: impl FnOnce() -> Result<T, DatabaseError> + Send + 'static,
         done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
     ) {
         if self.busy() {
@@ -183,6 +183,7 @@ impl TableView {
                 match result {
                     Ok(value) => done(this, value, window, cx),
                     Err(error) => {
+                        let error = error.to_string();
                         cx.emit(Event::Message(error.clone()));
                         this.error = error;
                     }
@@ -223,15 +224,7 @@ impl TableView {
             window,
             cx,
             move || {
-                let mut guard = session.lock_connection()?;
-                let SessionConnection {
-                    conn,
-                    table_metadata,
-                } = &mut *guard;
-                let (meta, _) = table_metadata.get(conn, &next.database, &next.table, reset)?;
-                let page = database::read_table_page(
-                    conn,
-                    meta,
+                let page = session.read_page(
                     TablePageQuery {
                         database: &next.database,
                         table: &next.table,
@@ -243,14 +236,9 @@ impl TableView {
                         equality_filters: &next.equality_filters,
                         cursor: cursor.as_deref(),
                     },
-                );
-                match page {
-                    Ok((data, cursor)) => Ok((next, meta.clone(), data, cursor)),
-                    Err(e) => {
-                        table_metadata.clear();
-                        Err(e)
-                    }
-                }
+                    reset,
+                )?;
+                Ok((next, page.metadata, page.results, page.cursor))
             },
             move |this, (spec, meta, data, cursor), window, cx| {
                 if reset {
@@ -381,10 +369,7 @@ impl TableView {
             "Loading table definition…",
             window,
             cx,
-            move || {
-                let mut guard = session.lock_connection()?;
-                database::get_table_ddl(&mut guard.conn, &spec.database, &spec.table)
-            },
+            move || session.table_ddl(&spec.database, &spec.table),
             |this, ddl, window, cx| {
                 this.ddl = Some(cx.new(|cx| {
                     EditorState::new(window, cx)

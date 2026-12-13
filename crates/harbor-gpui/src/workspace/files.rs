@@ -168,25 +168,6 @@ impl Workspace {
         }
         cx.notify();
     }
-
-    pub(super) fn toggle_drafts(&mut self, cx: &mut Context<Self>) {
-        self.save_task = None;
-        self.recover = !self.recover;
-        match self.persist(false, cx) {
-            Ok(()) => {
-                self.status = if self.recover {
-                    "Saving unsaved SQL locally for recovery.".into()
-                } else {
-                    "Draft recovery off. Stored drafts removed.".into()
-                }
-            }
-            Err(e) => {
-                self.recover = !self.recover;
-                self.status = format!("Could not update recovery settings: {e}");
-            }
-        }
-        cx.notify();
-    }
 }
 
 #[cfg(test)]

@@ -10,16 +10,14 @@ harbor-core = { path = "../harbor-core" }
 gpui-kit = { version = "0.13", features = ["tree-sitter-sql"] }
 dirs = "6"
 chrono = "0.4"
-mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 uuid = { version = "1", features = ["v4"] }
 rfd = "0.17"
-regex = "1"
 sqlformat = "0.5"
 lsp-types = "0.97"
 tempfile = "3"
-csv = "1"
 
 [dev-dependencies]
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 gpui-kit = { version = "0.13", features = ["test-support"] }

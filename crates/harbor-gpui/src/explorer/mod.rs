@@ -18,8 +18,8 @@ use gpui_kit::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent,
     SharedString, Stateful, WeakEntity, Window, canvas, div, prelude::*, px, relative,
 };
-use harbor_core::{profiles::ProfileStore, workspace_state::DatabaseSession};
-use mysql::prelude::Queryable;
+use harbor_core::{profiles::ProfileStore, session::DatabaseSession};
+
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -59,12 +59,12 @@ fn connect(
     profile_id: String,
     password: Option<String>,
 ) -> Result<Connection, String> {
-    let (session, info) = DatabaseSession::connect(store, &profile_id, password)?;
+    let (session, info) =
+        DatabaseSession::connect(store, &profile_id, password).map_err(|e| e.to_string())?;
     Ok(Connection {
         database: info.selected_database.clone(),
         info: Arc::new(info),
         session: Arc::new(session),
-        queries: Arc::default(),
         profile_id,
     })
 }
@@ -274,14 +274,13 @@ impl Explorer {
         cx.notify();
         let session = conn.session.clone();
         let task = cx.background_spawn(async move {
-            let result = session.lock_connection().and_then(|mut live|{
-                if select {
-                    harbor_core::database::load_tables(&mut live.conn,&db)
-                } else {
-                    live.conn.exec("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",(&db,)).map_err(|e|e.to_string())
-                }
-            });
-            (session,db,result)
+            let result = if select {
+                session.select_database(&db)
+            } else {
+                session.list_tables(&db)
+            }
+            .map_err(|e| e.to_string());
+            (session, db, result)
         });
         cx.spawn(async move |this, cx| {
             let (session, db, result) = task.await;
