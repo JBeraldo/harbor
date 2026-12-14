@@ -50,6 +50,10 @@ pub struct ConnectionProfile {
     #[serde(default)]
     pub tls_client_key_path: String,
     #[serde(default)]
+    pub production: bool,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
     pub compression: bool,
     #[serde(default)]
     pub tcp_keepalive_seconds: Option<u32>,
@@ -65,6 +69,9 @@ fn default_password_valid() -> bool {
 
 impl ConnectionProfile {
     pub fn validate_connection_settings(&self) -> Result<(), String> {
+        if (self.read_only || self.production) && !self.init_sql.trim().is_empty() {
+            return Err("Remove startup SQL before enabling read-only or production mode.".into());
+        }
         if !(1..=3600).contains(&self.query_timeout_seconds) {
             return Err("Query timeout must be between 1 and 3600 seconds".into());
         }
@@ -576,6 +583,8 @@ mod tests {
             socket_path: String::new(),
             tls_client_cert_path: String::new(),
             tls_client_key_path: String::new(),
+            production: false,
+            read_only: false,
             compression: false,
             tcp_keepalive_seconds: None,
             init_sql: String::new(),
@@ -606,6 +615,8 @@ mod tests {
             socket_path: String::new(),
             tls_client_cert_path: String::new(),
             tls_client_key_path: String::new(),
+            production: false,
+            read_only: false,
             compression: false,
             tcp_keepalive_seconds: None,
             init_sql: String::new(),
@@ -643,6 +654,8 @@ mod tests {
             socket_path: String::new(),
             tls_client_cert_path: String::new(),
             tls_client_key_path: String::new(),
+            production: false,
+            read_only: false,
             compression: false,
             tcp_keepalive_seconds: None,
             init_sql: String::new(),

@@ -1,21 +1,29 @@
 use super::*;
 
 impl TableView {
-    pub(in crate::tables) fn row_actions(&self, cx: &Context<Self>) -> gpui::Div {
-        if matches!(self.panel, Some(ChangePanel::Insert(_))) {
-            return h_flex()
-                .gap_1()
-                .child(hint(cx, "New row"))
-                .child(
-                    action_icon("back-to-table", "Cancel (Esc)", IconName::X)
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_editor(cx))),
-                )
-                .child(
-                    action_icon("stage-row", "Stage row (Return)", IconName::Check)
-                        .primary()
-                        .on_click(cx.listener(|this, _, _, cx| this.stage_insert(cx))),
-                );
+    fn change_summary(&self, cx: &App) -> gpui::Div {
+        let pending = self.changes.count()
+            + match &self.panel {
+                Some(ChangePanel::Insert(form)) => usize::from(form.index.is_none()),
+                Some(ChangePanel::Cell(form)) => {
+                    usize::from(!self.changes.rows.contains_key(&form.r))
+                }
+                _ => 0,
+            };
+        let rows = if pending == 1 {
+            "1 row".into()
+        } else {
+            format!("{pending} rows")
+        };
+        let deletes = self.changes.rows.values().filter(|row| row.delete).count();
+        match deletes {
+            0 => hint(cx, rows),
+            n if n == pending => hint(cx, format!("Delete {rows}")).text_color(cx.theme().danger),
+            n => hint(cx, format!("{rows} · {n} to delete")).text_color(cx.theme().danger),
         }
+    }
+
+    pub(in crate::tables) fn row_actions(&self, cx: &Context<Self>) -> gpui::Div {
         let disabled = self.locked();
         let can_delete = !self.selected.is_empty()
             && self
@@ -25,6 +33,31 @@ impl TableView {
         let count = self.selected.len();
         h_flex()
             .flex_none()
+            .when(
+                self.editing() || (self.changes.count() > 0 && self.panel.is_none()),
+                |bar| {
+                    let busy = self.busy() || self.session_busy;
+                    bar.child(self.change_summary(cx).mr_1())
+                        .child(
+                            action_icon("discard", "Discard all table changes", IconName::X)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.changes = Changes::default();
+                                    this.sync_changes(cx);
+                                })),
+                        )
+                        .child(
+                            action_icon(
+                                "apply-changes",
+                                "Apply all changes in a separate transaction",
+                                IconName::Check,
+                            )
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, w, cx| this.apply(w, cx))),
+                        )
+                        .child(div().mx_2().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+                },
+            )
             .child(
                 action_icon("add-row", "Insert row", IconName::Plus)
                     .disabled(disabled || self.data.is_none())
@@ -33,94 +66,59 @@ impl TableView {
             .child(
                 action_icon(
                     "delete-rows",
-                    format!("Remove selected rows ({count})"),
+                    format!("Toggle deletion for selected rows ({count})"),
                     IconName::Trash,
                 )
                 .disabled(disabled || !can_delete)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.panel = Some(ChangePanel::Delete(this.selected.clone()));
-                    this.changed(cx);
+                    let rows = std::mem::take(&mut this.selected);
+                    this.toggle_delete(&rows, cx);
                 })),
             )
     }
 
-    pub(in crate::tables) fn changes_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(in crate::tables) fn pending_inserts(&self, cx: &Context<Self>) -> impl IntoElement {
         let disabled = self.locked();
         v_flex()
             .flex_none()
-            .child(
+            .id("inserts")
+            .max_h(px(118.))
+            .overflow_y_scroll()
+            .children(self.changes.inserts.iter().enumerate().map(|(i, insert)| {
+                let fields = insert
+                    .values
+                    .iter()
+                    .map(|v| format!("{} = {}", v.column, v.value.as_deref().unwrap_or("NULL")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 row()
-                    .id("change-actions")
-                    .overflow_x_scroll()
-                    .when(self.dirty(), |v| {
-                        v.child(hint(
-                            cx,
-                            format!("{} pending row change(s)", self.changes.count()),
-                        ))
-                        .child(
-                            btn("discard", "Discard")
-                                .ghost()
-                                .disabled(disabled)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.changes = Changes::default();
-                                    this.sync_changes(cx);
-                                })),
-                        )
-                        .child(
-                            btn("review", "Review changes")
-                                .primary()
-                                .disabled(disabled)
-                                .on_click(cx.listener(|this, _, w, cx| this.review(w, cx))),
-                        )
-                    }),
-            )
-            .when(!self.changes.inserts.is_empty(), |v| {
-                v.child(
-                    v_flex()
-                        .id("inserts")
-                        .max_h(px(118.))
-                        .overflow_y_scroll()
-                        .children(self.changes.inserts.iter().enumerate().map(|(i, insert)| {
-                            let fields = insert
-                                .values
-                                .iter()
-                                .map(|v| {
-                                    format!(
-                                        "{} = {}",
-                                        v.column,
-                                        v.value.as_deref().unwrap_or("NULL")
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            row()
-                                .child(
-                                    hint(cx, format!("New row {} · {fields}", i + 1))
-                                        .flex_1()
-                                        .truncate(),
-                                )
-                                .child(
-                                    Button::new(("edit-insert", i))
-                                        .small()
-                                        .label("Edit row")
-                                        .disabled(disabled)
-                                        .on_click(cx.listener(move |this, _, w, cx| {
-                                            this.insert(None, Some(i), w, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("remove-insert", i))
-                                        .small()
-                                        .label("Remove")
-                                        .disabled(disabled)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.changes.inserts.remove(i);
-                                            this.sync_changes(cx);
-                                        })),
-                                )
-                        })),
-                )
-            })
+                    .child(
+                        hint(cx, format!("New row {} · {fields}", i + 1))
+                            .flex_1()
+                            .truncate(),
+                    )
+                    .child(
+                        Button::new(("edit-insert", i))
+                            .small()
+                            .label("Edit row")
+                            .disabled(disabled)
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| {
+                                    this.insert(None, Some(i), w, cx)
+                                }),
+                            ),
+                    )
+                    .child(
+                        Button::new(("remove-insert", i))
+                            .small()
+                            .label("Remove")
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.changes.inserts.remove(i);
+                                this.sync_changes(cx);
+                            })),
+                    )
+            }))
     }
 
     pub(in crate::tables) fn panel_view(
@@ -164,29 +162,14 @@ impl TableView {
                             ),
                     )
             }
-            ChangePanel::Delete(rows) => {
-                let rows = rows.clone();
-                content
-                    .child(format!(
-                        "Toggle staged deletion for {} selected row(s)?",
-                        rows.len()
-                    ))
-                    .child(hint(
-                        cx,
-                        "Review and apply changes to write them to the database.",
-                    ))
-                    .child(row().child(back).child(
-                        btn("confirm-delete", "Confirm").primary().on_click(
-                            cx.listener(move |this, _, _, cx| this.toggle_delete(&rows, cx)),
-                        ),
-                    ))
-            }
             ChangePanel::Insert(_) => unreachable!("insert is rendered in the grid"),
-            ChangePanel::Review(_, preview) => content
+            ChangePanel::Review(request, preview) => content
                 .child("Review generated SQL")
                 .child(hint(
                     cx,
-                    "Changes run in a single transaction when you apply.",
+                    if self.recovered.is_some() {
+                        "Recovered edits may already have committed. Verify the target and existing rows before applying."
+                    } else { "Apply commits separately from console transactions." },
                 ))
                 .child(
                     v_flex()
@@ -210,10 +193,10 @@ impl TableView {
                     row().child(back).child(
                         btn(
                             "apply-changes",
-                            format!("Apply {} change(s)", self.changes.count()),
+                            format!("Apply {} change(s)", request.changes.len() + request.inserts.len()),
                         )
                         .primary()
-                        .disabled(self.busy())
+                        .disabled(self.busy() || self.session_busy)
                         .on_click(cx.listener(|this, _, w, cx| this.apply(w, cx))),
                     ),
                 ),

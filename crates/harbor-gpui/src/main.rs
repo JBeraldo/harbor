@@ -1,6 +1,7 @@
 extern crate gpui_kit as gpui;
 
 mod appearance;
+mod background;
 mod console;
 mod explorer;
 mod grid;
@@ -64,6 +65,7 @@ pub enum Event {
     RequestDisconnect,
     Database(Option<String>),
     SelectDatabase(String),
+    BackupDatabase(String),
     DatabaseUnknown,
     DatabaseFailed,
     OpenTable {

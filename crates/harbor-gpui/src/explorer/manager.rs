@@ -24,6 +24,8 @@ struct Fields {
     text: BTreeMap<&'static str, String>,
     init_sql: String,
     tls: bool,
+    production: bool,
+    read_only: bool,
     compression: bool,
     save_pass: bool,
 }
@@ -71,6 +73,8 @@ impl Fields {
             text,
             init_sql: profile.map_or(String::new(), |p| p.init_sql.clone()),
             tls: profile.is_none_or(|p| p.tls_mode == TlsMode::Required),
+            production: profile.is_some_and(|p| p.production),
+            read_only: profile.is_some_and(|p| p.read_only),
             compression: profile.is_some_and(|p| p.compression),
             save_pass: false,
         }
@@ -132,6 +136,8 @@ impl Fields {
             socket_path: val(SOCKET),
             tls_client_cert_path: val(CERT),
             tls_client_key_path: val(KEY),
+            production: self.production,
+            read_only: self.read_only,
             compression: self.compression,
             tcp_keepalive_seconds: optional_seconds(KEEPALIVE)?.map(|v| v as u32),
             init_sql: self.init_sql.trim().into(),
@@ -168,6 +174,8 @@ pub(super) struct Manager {
     init: Entity<TextareaState>,
     baseline: Fields,
     tls: bool,
+    production: bool,
+    read_only: bool,
     compression: bool,
     save_pass: bool,
     saved_pass: bool,
@@ -232,6 +240,8 @@ impl Manager {
             baseline,
             id: uuid::Uuid::new_v4().to_string(),
             tls: true,
+            production: false,
+            read_only: false,
             compression: false,
             save_pass: false,
             saved_pass: false,
@@ -255,6 +265,8 @@ impl Manager {
                 .collect(),
             init_sql: self.init.read(cx).value().to_string(),
             tls: self.tls,
+            production: self.production,
+            read_only: self.read_only,
             compression: self.compression,
             save_pass: self.save_pass,
         }
@@ -272,6 +284,8 @@ impl Manager {
         self.baseline = Fields::from_profile(profile);
         self.save_pass = false;
         self.saved_pass = false;
+        self.production = self.baseline.production;
+        self.read_only = self.baseline.read_only;
         self.compression = self.baseline.compression;
         self.tls = self.baseline.tls;
         self.invalid = None;
@@ -385,6 +399,68 @@ impl Manager {
         .detach();
     }
 
+    fn install_connection(
+        &mut self,
+        connection: Connection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use harbor_core::session::Decision;
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let old = owner
+            .read(cx)
+            .connection
+            .as_ref()
+            .map(|c| c.session.clone());
+        let decision = old.as_ref().map_or(Decision::Allow, |s| s.policy().switch);
+        if !self.can_connect(cx) || decision == Decision::Block {
+            return self.fail(
+                "The current session is busy or has pending changes.".into(),
+                cx,
+            );
+        }
+        if decision == Decision::Allow {
+            owner.update(cx, |owner, cx| owner.connected(connection, cx));
+            window.close_dialog(cx);
+            return;
+        }
+        self.busy = true;
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Switch connections with unknown transaction state?",
+            Some("Switching may roll back uncommitted changes."),
+            &["Cancel", "Switch"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let confirmed = matches!(answer.await, Ok(1));
+            let _ = view.update_in(cx, |this, w, cx| {
+                this.busy = false;
+                cx.notify();
+                if !confirmed {
+                    return;
+                }
+                let still_allowed = old
+                    .as_ref()
+                    .zip(owner.read(cx).connection.as_ref())
+                    .is_some_and(|(old, current)| {
+                        Arc::ptr_eq(old, &current.session) && old.policy().switch != Decision::Block
+                    });
+                if !this.can_connect(cx) || !still_allowed {
+                    return this.fail(
+                        "The current session changed. Try connecting again.".into(),
+                        cx,
+                    );
+                }
+                owner.update(cx, |owner, cx| owner.connected(connection, cx));
+                w.close_dialog(cx);
+            });
+        })
+        .detach();
+    }
+
     fn can_connect(&self, cx: &App) -> bool {
         self.owner
             .upgrade()
@@ -471,15 +547,7 @@ impl Manager {
                 this.status = "Connection profile saved.".into();
                 if let Some(result) = result {
                     match result {
-                        Ok(connection) => {
-                            if this
-                                .owner
-                                .update(cx, |owner, cx| owner.connected(connection, cx))
-                                .is_ok()
-                            {
-                                w.close_dialog(cx);
-                            }
-                        }
+                        Ok(connection) => this.install_connection(connection, w, cx),
                         Err(error) => this.fail(format!("Could not connect. {error}"), cx),
                     }
                 }
@@ -545,15 +613,29 @@ impl Manager {
             .min_w_0()
             .h_full()
             .gap_3()
-            .px_4()
-            .py_1()
+            .px_5()
+            .py_2()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Connection details"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Configure how Harbor connects to your database."),
+                    ),
+            )
             .child(self.field(cx, NAME))
             .child(pair(HOST, PORT))
             .child(pair(USER, DATABASE))
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().text_xs().child("Connection security"))
                     .child(self.switch("Verified TLS", |s| &mut s.tls, self.tls, cx))
                     .when(!self.tls, |r| {
                         r.child(
@@ -610,6 +692,18 @@ impl Manager {
                         cx.notify();
                     })),
             )
+            .child(self.switch(
+                "Production · confirm console writes",
+                |s| &mut s.production,
+                self.production,
+                cx,
+            ))
+            .child(self.switch(
+                "Read-only · block writes and startup SQL",
+                |s| &mut s.read_only,
+                self.read_only,
+                cx,
+            ))
             .when(self.advanced, |r| {
                 r.child(pair(QUERY, TIMEOUT))
                     .child(pair(WRITE, KEEPALIVE))
@@ -650,7 +744,7 @@ impl Render for Manager {
             .h_full()
             .p_2()
             .gap_2()
-            .rounded(px(14.))
+            .rounded(px(8.))
             .bg(cx.theme().sidebar)
             .child(crate::appearance::section("Saved connections", cx))
             .child(
@@ -698,9 +792,10 @@ impl Render for Manager {
             )
             .child(
                 Button::new("new-profile")
+                    .small()
                     .label("New connection")
                     .icon(icon(gpui::assets::IconName::Plus))
-                    .rounded(px(16.))
+                    .rounded(px(6.))
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, w, cx| this.request(Action::New, w, cx))),
             );
@@ -732,6 +827,9 @@ impl Render for Manager {
             .when(confirming, |r| {
                 r.child(
                     h_flex()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(cx.theme().border.opacity(0.6))
                         .gap_2()
                         .child(div().flex_1().child(if deleting {
                             "Delete this profile and its saved password?"
@@ -740,7 +838,7 @@ impl Render for Manager {
                         }))
                         .child(
                             Button::new("keep")
-                                .rounded(px(16.))
+                                .rounded(px(6.))
                                 .px_4()
                                 .label(if deleting { "Cancel" } else { "Keep editing" })
                                 .on_click(cx.listener(|s, _, _, cx| {
@@ -750,7 +848,7 @@ impl Render for Manager {
                         )
                         .child(
                             Button::new("confirm")
-                                .rounded(px(16.))
+                                .rounded(px(6.))
                                 .px_4()
                                 .danger()
                                 .label(if deleting { "Delete" } else { "Discard" })
@@ -765,13 +863,16 @@ impl Render for Manager {
             .when(!confirming, |r| {
                 r.child(
                     h_flex()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(cx.theme().border.opacity(0.6))
                         .gap_2()
                         .when(saved, |r| {
                             r.child(
                                 Button::new("delete")
-                                    .rounded(px(16.))
+                                    .rounded(px(6.))
                                     .px_4()
-                                    .danger()
+                                    .ghost()
                                     .label("Delete")
                                     .disabled(self.busy)
                                     .on_click(
@@ -782,7 +883,7 @@ impl Render for Manager {
                         .child(div().flex_1())
                         .child(
                             Button::new("cancel")
-                                .rounded(px(16.))
+                                .rounded(px(6.))
                                 .px_4()
                                 .ghost()
                                 .label("Cancel")
@@ -791,7 +892,7 @@ impl Render for Manager {
                         )
                         .child(
                             Button::new("save")
-                                .rounded(px(16.))
+                                .rounded(px(6.))
                                 .px_4()
                                 .label("Save profile")
                                 .disabled(self.busy || self.checking)
@@ -799,7 +900,7 @@ impl Render for Manager {
                         )
                         .child(
                             Button::new("connect")
-                                .rounded(px(16.))
+                                .rounded(px(6.))
                                 .px_4()
                                 .primary()
                                 .label("Connect")

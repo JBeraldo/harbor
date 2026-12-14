@@ -4,24 +4,61 @@ impl Workspace {
     pub(super) fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Changed => {
-                if self.saves.closing() {
+                if self.recover_rows || self.saves.closing() {
                     self.schedule_save(cx);
                 }
             }
             Event::Manage => {
-                let allowed = !self.busy(cx) && !self.table_dirty(cx);
+                let allowed = self.policy(cx).switch != Decision::Block;
                 self.explorer.update(cx, |e, cx| {
                     e.set_connect_allowed(allowed, cx);
                     e.manage(window, cx);
                 });
             }
             Event::RequestDisconnect => {
-                if self.may_connect(cx) {
+                let policy = self.policy(cx);
+                if let Some(reason) = policy.reason {
+                    self.status = reason.into();
+                } else if policy.switch == Decision::Confirm {
+                    if self.prompting {
+                        return;
+                    }
+                    self.prompting = true;
+                    let session = self.connection.as_ref().map(|c| c.session.clone());
+                    let answer = window.prompt(
+                        PromptLevel::Warning,
+                        "Disconnect with unknown transaction state?",
+                        Some("Disconnecting may roll back uncommitted changes."),
+                        &["Cancel", "Disconnect"],
+                        cx,
+                    );
+                    cx.spawn_in(window, async move |view, cx| {
+                        let confirmed = matches!(answer.await, Ok(1));
+                        let _ = view.update_in(cx, |this, _, cx| {
+                            this.prompting = false;
+                            let same_session =
+                                session.as_ref().zip(this.connection.as_ref()).is_some_and(
+                                    |(old, current)| std::sync::Arc::ptr_eq(old, &current.session),
+                                );
+                            if confirmed
+                                && same_session
+                                && this.policy(cx).switch != Decision::Block
+                            {
+                                this.explorer.update(cx, |e, cx| e.disconnect(cx));
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
                     self.explorer.update(cx, |e, cx| e.disconnect(cx));
                 }
             }
             Event::Connected(conn) => self.change_connection(Some(conn), window, cx),
             Event::Disconnected => self.change_connection(None, window, cx),
+            Event::BackupDatabase(db) => {
+                self.database_file(database::Operation::Backup(db), window, cx)
+            }
             Event::SelectDatabase(db) => {
                 if !self.busy(cx) && self.may_switch(cx) {
                     self.explorer
@@ -95,8 +132,8 @@ impl Workspace {
                 self.status = message;
             }
         }
-        let locked = self.tabs.iter().any(|t| t.busy(cx)) || self.editing(cx);
-        let connect_allowed = !self.busy(cx) && !self.table_dirty(cx);
+        let locked = self.database_busy || self.tabs.iter().any(|t| t.busy(cx)) || self.editing(cx);
+        let connect_allowed = self.policy(cx).switch != Decision::Block;
         self.explorer.update(cx, |e, cx| {
             e.set_locked(locked, cx);
             e.set_connect_allowed(connect_allowed, cx);
@@ -109,8 +146,12 @@ impl Workspace {
             .map(|t| t.id().to_owned())
             .collect();
         for tab in &self.tabs {
+            if let Tab::Table { view, .. } = tab {
+                view.update(cx, |v, cx| v.set_session_busy(self.database_busy, cx));
+            }
             if let Tab::Sql { doc, view } = tab {
-                let other_busy = explorer_busy || busy_ids.iter().any(|id| id != &doc.id);
+                let other_busy =
+                    self.database_busy || explorer_busy || busy_ids.iter().any(|id| id != &doc.id);
                 view.update(cx, |v, cx| v.set_locked(other_busy, cx));
             }
         }
@@ -137,10 +178,17 @@ impl Workspace {
                 .pending
                 .as_ref()
                 .is_some_and(|state| state.profile_id == conn.profile_id)
-                && let Some(state) = self.pending.take()
+                && let Some(mut state) = self.pending.take()
             {
                 for (id, spec) in state.tables {
-                    self.open_table(spec, Some(id), window, cx);
+                    self.open_table(spec, Some(id.clone()), window, cx);
+                    if self.recover_rows
+                        && let Some(draft) = state.staged.remove(&id)
+                        && let Some(Tab::Table { view, .. }) =
+                            self.tabs.iter().find(|t| t.id() == id)
+                    {
+                        view.update(cx, |table, cx| table.offer_recovery(draft, cx));
+                    }
                 }
                 self.tabs.sort_by_key(|t| {
                     state

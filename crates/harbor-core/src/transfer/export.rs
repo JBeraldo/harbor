@@ -1,6 +1,6 @@
 use super::{Outcome, Progress};
 use crate::{
-    database::{EqualityFilter, is_binary_column, table_select},
+    database::{EqualityFilter, table_select},
     table::{metadata::load_metadata, row_ops::full_text},
 };
 use mysql::{Conn, Value, prelude::Queryable};
@@ -71,52 +71,27 @@ pub fn export_table(
         let query = conn
             .exec_iter(sql, mysql::Params::Positional(params))
             .map_err(|e| e.to_string())?;
-        let columns = query.columns().as_ref().to_vec();
-        let mut writer = csv::Writer::from_writer(temporary.as_file_mut());
-        writer
-            .write_record(columns.iter().map(|c| {
-                let name = c.name_str();
-                if request.spreadsheet_safe {
-                    spreadsheet_cell(&name)
-                } else {
-                    name.into_owned()
+        count = super::stream::write_rows(
+            query,
+            destination,
+            &request.table,
+            temporary.as_file_mut(),
+            request.spreadsheet_safe,
+            |n| {
+                count = n;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
                 }
-            }))
-            .map_err(|e| e.to_string())?;
-        for row in query {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Cancelled".into());
-            }
-            let row = row.map_err(|e| e.to_string())?;
-            let values = columns
-                .iter()
-                .enumerate()
-                .map(|(index, column)| {
-                    csv_value(
-                        row.as_ref(index).ok_or("Missing cell")?,
-                        is_binary_column(column.column_type(), column.character_set()),
-                        column.column_type(),
-                    )
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let values = values.into_iter().map(|value| {
-                if request.spreadsheet_safe {
-                    spreadsheet_cell(&value)
-                } else {
-                    value
+                if n > 0 && n % 100 == 0 {
+                    progress(Progress {
+                        phase: "Exporting".into(),
+                        rows: n,
+                        total: None,
+                    });
                 }
-            });
-            writer.write_record(values).map_err(|e| e.to_string())?;
-            count += 1;
-            if count % 100 == 0 {
-                progress(Progress {
-                    phase: "Exporting".into(),
-                    rows: count,
-                    total: None,
-                });
-            }
-        }
-        writer.flush().map_err(|e| e.to_string())?;
+                Ok(())
+            },
+        )?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -150,10 +125,13 @@ pub(crate) fn csv_value(
     if let Value::Bytes(bytes) = value
         && binary
     {
-        return Ok(format!(
-            "0x{}",
-            bytes.iter().map(|b| format!("{b:02X}")).collect::<String>()
-        ));
+        use std::fmt::Write as _;
+        let mut text = String::with_capacity(2 + bytes.len() * 2);
+        text.push_str("0x");
+        for byte in bytes {
+            write!(text, "{byte:02X}").expect("writing to a String cannot fail");
+        }
+        return Ok(text);
     }
     let value = match (value, column_type) {
         (

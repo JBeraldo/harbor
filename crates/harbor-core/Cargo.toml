@@ -19,3 +19,9 @@ thiserror = "2"
 
 [dev-dependencies]
 uuid = { version = "1", features = ["v4"] }
+criterion = { version = "0.8", default-features = false }
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[[bench]]
+name = "runtime"
+harness = false

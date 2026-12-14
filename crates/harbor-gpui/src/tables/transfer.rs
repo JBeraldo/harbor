@@ -23,6 +23,14 @@ pub(super) struct Csv {
     reload: bool,
 }
 
+impl Drop for Csv {
+    fn drop(&mut self) {
+        if let Some(tasks) = &self.active {
+            tasks.cancel(&self.task_id);
+        }
+    }
+}
+
 fn mapping_error(meta: &TableMetadata, mappings: &[Option<String>]) -> Option<String> {
     transfer::validate_mapping(meta, mappings)
         .err()
@@ -30,16 +38,22 @@ fn mapping_error(meta: &TableMetadata, mappings: &[Option<String>]) -> Option<St
 }
 
 impl TableView {
-    pub(super) fn choose_csv(&mut self, import: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_transfer(
+        &mut self,
+        import: bool,
+        ext: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.blocked() || self.metadata.is_none() {
             return;
         }
-        self.busy = Some("Choosing CSV file…");
+        self.busy = Some("Choosing file…");
         self.error.clear();
         self.changed(cx);
-        let file = format!("{}.csv", self.spec.table);
+        let file = format!("{}.{ext}", self.spec.table);
         cx.spawn_in(w, async move |weak, cx| {
-            let dialog = rfd::AsyncFileDialog::new().add_filter("CSV", &["csv"]);
+            let dialog = rfd::AsyncFileDialog::new().add_filter(ext.to_uppercase(), &[ext]);
             let chosen = if import {
                 dialog.pick_file().await
             } else {
@@ -53,13 +67,13 @@ impl TableView {
                 if !path.is_absolute()
                     || !path
                         .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(ext))
                 {
-                    this.error = "Select a .csv file.".into();
+                    this.error = format!("Select a .{ext} file.");
                     return;
                 }
                 this.run(
-                    "Preparing CSV…",
+                    "Preparing transfer…",
                     w,
                     cx,
                     move || {
@@ -195,15 +209,24 @@ impl TableView {
                         *p = Some(next)
                     }
                 };
-                if let Some(request) = import {
+                Ok(if let Some(request) = import {
                     job.import(&request, update)
                 } else {
                     job.export(&export, update)
-                }
+                })
             },
-            |this, outcome, _, _| {
+            |this, outcome, _, cx| {
                 if let Some(csv) = &mut this.csv {
                     csv.active = None;
+                    csv.cancelling = false;
+                    let outcome = match outcome {
+                        Ok(result) => result,
+                        Err(e) => {
+                            this.error = e.to_string();
+                            cx.emit(Event::Message(this.error.clone()));
+                            return;
+                        }
+                    };
                     csv.reload = csv.preview.is_some() && outcome.rows > 0;
                     let mut message = if csv.preview.is_some() {
                         format!("{} rows committed.", outcome.rows)
@@ -233,10 +256,7 @@ impl TableView {
         let id = csv.task_id.clone();
         csv.cancelling = true;
         cx.notify();
-        cx.background_spawn(async move {
-            tasks.cancel(&id);
-        })
-        .detach();
+        tasks.cancel(&id);
     }
 
     fn mapping_button(
@@ -289,7 +309,7 @@ impl TableView {
     }
 
     pub(super) fn csv_view(&self, csv: &Csv, cx: &mut Context<Self>) -> gpui::Div {
-        let disabled = self.busy() || csv.outcome.is_some();
+        let disabled = self.session_busy || self.busy() || csv.outcome.is_some();
         let mut body = v_flex()
             .flex_1()
             .min_h_0()
@@ -298,7 +318,7 @@ impl TableView {
             .child(csv.path.clone());
         let mut invalid = false;
         if let Some(preview) = &csv.preview {
-            body=body.child(hint(cx, format!("{} rows · first {} shown · earlier committed batches remain if a later batch fails.",preview.total_rows,preview.rows.len())))
+            body=body.child(hint(cx, format!("{} rows · first {} shown · imports commit separately from the console. Earlier batches remain if a later batch fails.",preview.total_rows,preview.rows.len())))
                 .child(row().child("NULL marker").child(div().w(px(90.)).child(Input::new(&csv.marker).small().disabled(disabled).aria_label("CSV NULL marker")))
                     .child(hint(cx, "Rows per transaction")).children([50,100,500,1000].into_iter().map(|n|Button::new(("batch",n)).small()
                         .label(n.to_string()).disabled(disabled).when(csv.batch_size==n,|b|b.primary()).on_click(cx.listener(move|this,_,_,cx|{
@@ -321,6 +341,8 @@ impl TableView {
                 invalid = true;
                 body = body.child(hint(cx, error));
             }
+        } else if !csv.path.to_lowercase().ends_with(".csv") {
+            body=body.child(hint(cx,"Export all matching rows with full values. JSON stores non-null values as strings. SQL inserts target the original table name."));
         } else {
             body=body.child(hint(cx, "Export all matching rows, with full values and all columns. Formula protection prefixes potentially active cells with an apostrophe."))
                 .child(h_flex().child(btn("csv-safe",if csv.safe{"✓ Protect spreadsheet formulas"}else{"Protect spreadsheet formulas"})

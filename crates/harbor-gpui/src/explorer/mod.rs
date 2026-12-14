@@ -1,4 +1,6 @@
 use gpui_kit::component::ActiveTheme;
+mod actions;
+mod alter;
 mod diagram;
 mod manager;
 mod mermaid;
@@ -29,6 +31,18 @@ use std::{
 #[derive(Default)]
 struct Catalog {
     tables: Vec<String>,
+    views: Vec<String>,
+    columns: std::collections::BTreeMap<String, Vec<(String, String)>>,
+    triggers: std::collections::BTreeMap<String, Vec<String>>,
+    indexes: std::collections::BTreeMap<String, Vec<String>>,
+    constraints: std::collections::BTreeMap<String, Vec<(String, String)>>,
+    functions: Vec<String>,
+    procedures: Vec<String>,
+    events: Vec<String>,
+    expanded_objects: HashSet<&'static str>,
+    expanded_tables: HashSet<String>,
+    expanded_table_groups: HashSet<(String, &'static str)>,
+    collapsed_views: bool,
     error: Option<String>,
     loading: bool,
     expanded: bool,
@@ -36,16 +50,59 @@ struct Catalog {
     extra: usize,
 }
 
+/// The saved-profile lookup and login are separate asynchronous steps.
+/// A manual choice invalidates both, including a late startup callback.
+enum ConnectionState {
+    Pending,
+    FindingProfile,
+    Connecting,
+    Connected(Connection),
+    Disconnected,
+    Failed,
+}
+
+impl ConnectionState {
+    fn as_ref(&self) -> Option<&Connection> {
+        if let Self::Connected(c) = self {
+            Some(c)
+        } else {
+            None
+        }
+    }
+    fn as_mut(&mut self) -> Option<&mut Connection> {
+        if let Self::Connected(c) = self {
+            Some(c)
+        } else {
+            None
+        }
+    }
+    fn cancel_startup(&mut self) {
+        if matches!(
+            self,
+            Self::Pending | Self::FindingProfile | Self::Connecting
+        ) {
+            *self = Self::Disconnected;
+        }
+    }
+}
+
+#[test]
+fn manual_choice_invalidates_all_startup_steps() {
+    use ConnectionState::*;
+    for mut state in [Pending, FindingProfile, Connecting] {
+        state.cancel_startup();
+        assert!(matches!(state, Disconnected));
+    }
+}
+
 pub struct Explorer {
     store: ProfileStore,
-    connection: Option<Connection>,
-    startup: bool,
+    connection: ConnectionState,
     preferred: String,
     locked: bool,
     connect_allowed: bool,
     selecting: bool,
     search: Entity<InputState>,
-    selector: bool,
     collapsed: bool,
     catalogs: HashMap<String, Catalog>,
     hidden: HashSet<String>,
@@ -83,8 +140,9 @@ impl Explorer {
             dir.with_file_name("com.example.mysql-client")
                 .join("connections.json"),
         );
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search databases and tables"));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search databases, tables and views")
+        });
         cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify()
@@ -95,13 +153,11 @@ impl Explorer {
         Self {
             store,
             search,
-            connection: None,
+            connection: ConnectionState::Pending,
             preferred: String::new(),
-            startup: true,
             locked: false,
             connect_allowed: true,
             selecting: false,
-            selector: false,
             collapsed: false,
             catalogs: HashMap::new(),
             hidden: HashSet::new(),
@@ -113,7 +169,7 @@ impl Explorer {
         self.preferred = id;
     }
     pub fn skip_startup(&mut self) {
-        self.startup = false;
+        self.connection.cancel_startup();
     }
     pub fn busy(&self) -> bool {
         self.selecting
@@ -136,9 +192,10 @@ impl Explorer {
     }
 
     fn startup(&mut self, cx: &mut Context<Self>) {
-        if !self.startup || self.locked {
+        if self.locked || !matches!(self.connection, ConnectionState::Pending) {
             return;
         }
+        self.connection = ConnectionState::FindingProfile;
         let preferred = self.preferred.clone();
         let store = self.store.clone();
         let candidates = cx.background_spawn(async move {
@@ -154,13 +211,14 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let id = candidates.await;
             let _ = this.update(cx, |this, cx| {
-                if !this.startup || this.locked {
+                if this.locked || !matches!(this.connection, ConnectionState::FindingProfile) {
                     return;
                 }
                 let id = match id {
                     Ok(Some(id)) => id,
-                    Ok(None) => return,
+                    Ok(None) => return this.skip_startup(),
                     Err(err) => {
+                        this.connection = ConnectionState::Failed;
                         cx.emit(Event::Message(format!(
                             "Could not check saved connections: {err}"
                         )));
@@ -168,15 +226,16 @@ impl Explorer {
                     }
                 };
                 let store = this.store.clone();
+                this.connection = ConnectionState::Connecting;
                 let job = cx.background_spawn(async move { connect(&store, id, None) });
                 cx.spawn(async move |this, cx| {
                     let result = job.await;
                     let _ = this.update(cx, |this, cx| {
-                        if this.startup && !this.locked {
-                            this.skip_startup();
+                        if matches!(this.connection, ConnectionState::Connecting) && !this.locked {
                             match result {
                                 Ok(connection) => this.connected(connection, cx),
                                 Err(err) => {
+                                    this.connection = ConnectionState::Failed;
                                     cx.emit(Event::Message(format!("Could not connect: {err}")))
                                 }
                             }
@@ -194,9 +253,9 @@ impl Explorer {
         let store = self.store.clone();
         let owner = cx.weak_entity();
         let manager = cx.new(|cx| manager::Manager::new(store, owner, window, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let handle = manager.clone();
-            dialog
+            crate::appearance::dialog_surface(dialog, cx)
                 .title("Connection Manager")
                 .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .width(px(870.))
@@ -214,13 +273,12 @@ impl Explorer {
     fn connected(&mut self, connection: Connection, cx: &mut Context<Self>) {
         self.catalogs.clear();
         self.selected = None;
-        self.selector = false;
         self.collapsed = false;
         self.hidden = std::fs::read(visibility_path(&connection.profile_id))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        self.connection = Some(connection.clone());
+        self.connection = ConnectionState::Connected(connection.clone());
         self.set_database(connection.database.clone(), cx);
         cx.emit(Event::Connected(connection));
         cx.notify();
@@ -231,7 +289,7 @@ impl Explorer {
         if self.selecting || self.locked {
             return;
         }
-        self.connection = None;
+        self.connection = ConnectionState::Disconnected;
         self.catalogs.clear();
         self.selected = None;
         cx.emit(Event::Disconnected);
@@ -239,7 +297,7 @@ impl Explorer {
     }
 
     pub fn set_database(&mut self, database: Option<String>, cx: &mut Context<Self>) {
-        if let Some(connection) = &mut self.connection {
+        if let Some(connection) = self.connection.as_mut() {
             connection.database = database.clone();
             if let Some(db) = database
                 && !self.catalogs.contains_key(&db)
@@ -256,7 +314,9 @@ impl Explorer {
     }
 
     fn load(&mut self, db: String, select: bool, cx: &mut Context<Self>) {
-        let Some(conn) = &self.connection else { return };
+        let Some(conn) = self.connection.as_ref() else {
+            return;
+        };
         if self.selecting || (self.locked && select) {
             return;
         }
@@ -274,22 +334,26 @@ impl Explorer {
         cx.notify();
         let session = conn.session.clone();
         let task = cx.background_spawn(async move {
-            let result = if select {
-                session.select_database(&db)
+            let selection = if select {
+                session.select_database(&db).map(|_| ())
             } else {
-                session.list_tables(&db)
-            }
-            .map_err(|e| e.to_string());
-            (session, db, result)
+                Ok(())
+            };
+            let result = if selection.is_ok() {
+                Some(session.explorer_catalog(&db))
+            } else {
+                None
+            };
+            (session, db, selection, result)
         });
         cx.spawn(async move |this, cx| {
-            let (session, db, result) = task.await;
+            let (session, db, selection, result) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if select {
                     this.selecting = false;
                     cx.emit(Event::Changed);
                 }
-                let Some(conn) = &mut this.connection else {
+                let Some(conn) = this.connection.as_mut() else {
                     return;
                 };
                 if !Arc::ptr_eq(&conn.session, &session) {
@@ -297,24 +361,36 @@ impl Explorer {
                 }
                 let catalog = this.catalogs.entry(db.clone()).or_default();
                 catalog.loading = false;
+                if let Err(e) = selection {
+                    cx.emit(Event::DatabaseFailed);
+                    cx.emit(Event::Message(e.to_string()));
+                    cx.notify();
+                    return;
+                }
+                if select {
+                    conn.database = Some(db.clone());
+                    this.selected = None;
+                    cx.emit(Event::Database(Some(db.clone())));
+                }
+                let Some(result) = result else { return };
                 match result {
-                    Ok(tables) => {
-                        catalog.tables = tables;
+                    Ok(objects) => {
+                        catalog.tables = objects.tables;
+                        catalog.views = objects.views;
+                        catalog.columns = objects.columns;
+                        catalog.triggers = objects.triggers;
+                        catalog.indexes = objects.indexes;
+                        catalog.constraints = objects.constraints;
+                        catalog.functions = objects.functions;
+                        catalog.procedures = objects.procedures;
+                        catalog.events = objects.events;
                         catalog.error = None;
-                        if select {
-                            conn.database = Some(db.clone());
-                            this.selected = None;
-                            cx.emit(Event::Database(Some(db)));
-                        }
                     }
                     Err(e) => {
                         if catalog.tables.is_empty() {
-                            catalog.error = Some(e.clone());
+                            catalog.error = Some(e.to_string());
                         }
-                        if select {
-                            cx.emit(Event::DatabaseFailed);
-                        }
-                        cx.emit(Event::Message(e));
+                        cx.emit(Event::Message(e.to_string()));
                     }
                 }
                 cx.notify();
@@ -334,7 +410,9 @@ impl Explorer {
     }
 
     fn visibility(&mut self, db: String, visible: bool, cx: &mut Context<Self>) {
-        let Some(conn) = &self.connection else { return };
+        let Some(conn) = self.connection.as_ref() else {
+            return;
+        };
         if visible {
             self.hidden.remove(&db);
         } else {
@@ -365,7 +443,7 @@ impl Explorer {
         if self.locked || self.selecting {
             return;
         }
-        let Some(connection) = self.connection.clone() else {
+        let Some(connection) = self.connection.as_ref().cloned() else {
             return;
         };
         diagram::open(connection, db, table, window, cx);
@@ -423,7 +501,7 @@ fn row(cx: &App, id: impl Into<ElementId>, depth: f32) -> Stateful<Div> {
         .w_full()
         .h(px(30.))
         .px_1()
-        .pl(px(6. + depth * 12.))
+        .pl(px(6. + depth * 20.))
         .gap_1()
         .flex_shrink_0()
         .rounded(px(9.))
@@ -447,6 +525,8 @@ fn chevron(show: bool) -> gpui_kit::component::Icon {
     })
 }
 
+use harbor_core::{connection::DatabaseEngine, sql::quote_identifier as quote_ident};
+
 impl Explorer {
     fn table_row(&self, db: &str, name: &str, cx: &Context<Self>) -> impl IntoElement {
         let pair = (db.to_owned(), name.to_owned());
@@ -455,10 +535,39 @@ impl Explorer {
         let keyed = pair.clone();
         let owner = cx.weak_entity();
         let busy = self.locked || self.selecting;
-        row(cx, SharedString::from(format!("table:{pair:?}")), 3.)
+        let mutation_busy = busy
+            || !self.connect_allowed
+            || self
+                .connection
+                .as_ref()
+                .is_some_and(|c| c.session.read_only());
+        let engine = self.connection.as_ref().map(|c| c.info.engine);
+        let catalog = &self.catalogs[db];
+        let expanded = catalog.expanded_tables.contains(name);
+        let toggle = pair.clone();
+        let base = row(cx, SharedString::from(format!("table:{pair:?}")), 3.)
             .when(selected, |r| {
                 r.bg(cx.theme().list_active).text_color(cx.theme().link)
             })
+            .child(
+                Button::new(SharedString::from(format!("expand-table:{pair:?}")))
+                    .small()
+                    .ghost()
+                    .icon(chevron(expanded))
+                    .accessibility_label(format!(
+                        "{} {name}",
+                        if expanded { "Collapse" } else { "Expand" }
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(catalog) = this.catalogs.get_mut(&toggle.0) {
+                            if !catalog.expanded_tables.remove(&toggle.1) {
+                                catalog.expanded_tables.insert(toggle.1.clone());
+                            }
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    })),
+            )
             .child(icon(gpui_kit::assets::IconName::Table2).text_color(cx.theme().link))
             .child(div().truncate().child(name.to_owned()))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
@@ -479,23 +588,218 @@ impl Explorer {
                 let data = pair.clone();
                 let ddl = pair.clone();
                 let diagram = pair.clone();
-                menu.item(
+                let object = actions::Object::Table(pair.0.clone(), pair.1.clone());
+                let menu = menu.item(
                     item(&owner, "Open table data", move |this, _, cx| {
                         this.table(data.0.clone(), data.1.clone(), false, cx)
                     })
                     .disabled(busy),
+                );
+                actions::menu(menu, &owner, object, mutation_busy, engine)
+                    .item(
+                        item(&owner, "View table definition", move |this, _, cx| {
+                            this.table(ddl.0.clone(), ddl.1.clone(), true, cx)
+                        })
+                        .disabled(busy),
+                    )
+                    .item(
+                        item(&owner, "View table diagram", move |this, w, cx| {
+                            this.diagram(diagram.0.clone(), Some(diagram.1.clone()), w, cx)
+                        })
+                        .disabled(busy),
+                    )
+            });
+        let mut group = v_flex().w_full().child(base);
+        if expanded {
+            let columns = catalog
+                .columns
+                .get(name)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let triggers = catalog
+                .triggers
+                .get(name)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let indexes = catalog
+                .indexes
+                .get(name)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let constraints = catalog
+                .constraints
+                .get(name)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            group = group
+                .child(
+                    self.table_group(
+                        db,
+                        name,
+                        "Columns",
+                        columns
+                            .iter()
+                            .map(|(n, t)| {
+                                (
+                                    format!("{n}  {t}"),
+                                    None,
+                                    actions::Object::Column(db.into(), name.into(), n.clone()),
+                                )
+                            })
+                            .collect(),
+                        cx,
+                    ),
                 )
-                .item(
-                    item(&owner, "View table definition", move |this, _, cx| {
-                        this.table(ddl.0.clone(), ddl.1.clone(), true, cx)
-                    })
-                    .disabled(busy),
+                .child(
+                    self.table_group(
+                        db,
+                        name,
+                        "Indexes",
+                        indexes
+                            .iter()
+                            .map(|n| {
+                                (
+                                    n.clone(),
+                                    None,
+                                    actions::Object::Index(db.into(), name.into(), n.clone()),
+                                )
+                            })
+                            .collect(),
+                        cx,
+                    ),
                 )
-                .item(
-                    item(&owner, "View table diagram", move |this, w, cx| {
-                        this.diagram(diagram.0.clone(), Some(diagram.1.clone()), w, cx)
-                    })
-                    .disabled(busy),
+                .child(
+                    self.table_group(
+                        db,
+                        name,
+                        "Constraints",
+                        constraints
+                            .iter()
+                            .map(|(n, kind)| {
+                                (
+                                    n.clone(),
+                                    None,
+                                    actions::Object::Constraint(
+                                        db.into(),
+                                        name.into(),
+                                        n.clone(),
+                                        kind.clone(),
+                                    ),
+                                )
+                            })
+                            .collect(),
+                        cx,
+                    ),
+                )
+                .child(
+                    self.table_group(
+                        db,
+                        name,
+                        "Triggers",
+                        triggers
+                            .iter()
+                            .map(|n| {
+                                (
+                                    n.clone(),
+                                    Some(format!(
+                                        "SHOW CREATE TRIGGER {}.{};",
+                                        quote_ident(db),
+                                        quote_ident(n)
+                                    )),
+                                    actions::Object::Trigger(db.into(), n.clone()),
+                                )
+                            })
+                            .collect(),
+                        cx,
+                    ),
+                );
+        }
+        group
+    }
+
+    fn table_group(
+        &self,
+        db: &str,
+        table: &str,
+        label: &'static str,
+        items: Vec<(String, Option<String>, actions::Object)>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use gpui_kit::assets::IconName;
+        let key = (table.to_owned(), label);
+        let opened = self.catalogs[db].expanded_table_groups.contains(&key);
+        let database = db.to_owned();
+        let owner = cx.weak_entity();
+        let busy = self.locked
+            || self.selecting
+            || !self.connect_allowed
+            || self
+                .connection
+                .as_ref()
+                .is_some_and(|c| c.session.read_only());
+        let item_color = match label {
+            "Columns" => cx.theme().link,
+            "Indexes" => cx.theme().success,
+            "Constraints" => cx.theme().warning,
+            "Triggers" => cx.theme().danger,
+            _ => cx.theme().muted_foreground,
+        };
+        let engine = self.connection.as_ref().map(|c| c.info.engine);
+        v_flex()
+            .w_full()
+            .child(
+                row(
+                    cx,
+                    SharedString::from(format!("table-group:{db:?}:{table:?}:{label}")),
+                    4.,
+                )
+                .child(chevron(opened))
+                .child(icon(IconName::Folder).text_color(cx.theme().link))
+                .child(format!("{label}  {}", items.len()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(catalog) = this.catalogs.get_mut(&database) {
+                        if !catalog.expanded_table_groups.remove(&key) {
+                            catalog.expanded_table_groups.insert(key.clone());
+                        }
+                        cx.notify();
+                    }
+                })),
+            )
+            .when(opened, |group| {
+                group.children(
+                    items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (name, sql, object))| {
+                            let owner = owner.clone();
+                            row(
+                                cx,
+                                SharedString::from(format!(
+                                    "table-item:{db:?}:{table:?}:{label}:{index}"
+                                )),
+                                5.,
+                            )
+                            .child(
+                                icon(if label == "Columns" {
+                                    IconName::Columns3
+                                } else {
+                                    IconName::Table2
+                                })
+                                .text_color(item_color),
+                            )
+                            .child(div().truncate().child(name))
+                            .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                                if (event.click_count() >= 2
+                                    || matches!(event, ClickEvent::Keyboard(_)))
+                                    && let Some(sql) = &sql
+                                {
+                                    cx.emit(Event::NewConsole(sql.clone()));
+                                }
+                            }))
+                            .context_menu(move |menu, _, _| {
+                                actions::menu(menu, &owner, object.clone(), busy, engine)
+                            })
+                        }),
                 )
             })
     }
@@ -512,6 +816,13 @@ impl Explorer {
         let expanded = catalog.is_some_and(|c| c.expanded) || !filter.is_empty();
         let owner = cx.weak_entity();
         let busy = self.locked || self.selecting;
+        let mutation_busy = busy
+            || !self.connect_allowed
+            || self
+                .connection
+                .as_ref()
+                .is_some_and(|c| c.session.read_only());
+        let engine = self.connection.as_ref().map(|c| c.info.engine);
         let key = db.to_owned();
         let select = db.to_owned();
         let context = db.to_owned();
@@ -547,33 +858,43 @@ impl Explorer {
                         let select = context.clone();
                         let refresh = context.clone();
                         let chart = context.clone();
-                        menu.item(item(
-                            &owner,
-                            if expanded {
-                                "Collapse database"
-                            } else {
-                                "Expand database"
-                            },
-                            move |this, _, cx| this.toggle(&toggle, cx),
-                        ))
-                        .item(
-                            item(&owner, "Use database for SQL", move |this, w, cx| {
-                                this.select_database(select.clone(), w, cx)
-                            })
-                            .disabled(busy),
-                        )
-                        .item(
-                            item(&owner, "View schema diagram", move |this, w, cx| {
-                                this.diagram(chart.clone(), None, w, cx)
-                            })
-                            .disabled(busy),
-                        )
-                        .item(
-                            item(&owner, "Refresh tables", move |this, _, cx| {
-                                this.load(refresh.clone(), false, cx)
-                            })
-                            .disabled(busy),
-                        )
+                        let backup = context.clone();
+                        let object = actions::Object::Database(context.clone());
+                        let menu = menu
+                            .item(item(
+                                &owner,
+                                if expanded {
+                                    "Collapse database"
+                                } else {
+                                    "Expand database"
+                                },
+                                move |this, _, cx| this.toggle(&toggle, cx),
+                            ))
+                            .item(
+                                item(&owner, "Use database for SQL", move |this, w, cx| {
+                                    this.select_database(select.clone(), w, cx)
+                                })
+                                .disabled(busy),
+                            )
+                            .item(
+                                item(&owner, "View schema diagram", move |this, w, cx| {
+                                    this.diagram(chart.clone(), None, w, cx)
+                                })
+                                .disabled(busy),
+                            )
+                            .item(
+                                item(&owner, "Back up database…", move |_, _, cx| {
+                                    cx.emit(Event::BackupDatabase(backup.clone()))
+                                })
+                                .disabled(busy),
+                            )
+                            .item(
+                                item(&owner, "Refresh database objects", move |this, _, cx| {
+                                    this.load(refresh.clone(), false, cx)
+                                })
+                                .disabled(busy),
+                            );
+                        actions::menu(menu, &owner, object, mutation_busy, engine)
                     }),
             );
         let group = v_flex().w_full().flex_shrink_0().child(base);
@@ -587,7 +908,7 @@ impl Explorer {
             .label(if catalog.is_some() {
                 "Retry"
             } else {
-                "Load tables"
+                "Load database objects"
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.catalogs.entry(db_name.clone()).or_default().expanded = true;
@@ -597,7 +918,7 @@ impl Explorer {
             return group.child(reload);
         };
         if catalog.loading {
-            return group.child(div().pl_8().child("Loading tables…"));
+            return group.child(div().pl_8().child("Loading database objects…"));
         }
         if let Some(err) = &catalog.error {
             return group
@@ -623,9 +944,6 @@ impl Explorer {
                     }
                 })),
         );
-        if !opened {
-            return group;
-        }
         let all = filter.is_empty() || db.to_lowercase().contains(filter);
         let limit = 200 + catalog.extra;
         let tables = catalog
@@ -635,16 +953,18 @@ impl Explorer {
             .take(limit + 1)
             .collect::<Vec<_>>();
         let more = db.to_owned();
-        group
-            .children(tables.iter().take(limit).map(|t| self.table_row(db, t, cx)))
-            .when(tables.is_empty(), |group| {
+        let group = group
+            .when(opened, |group| {
+                group.children(tables.iter().take(limit).map(|t| self.table_row(db, t, cx)))
+            })
+            .when(opened && tables.is_empty(), |group| {
                 group.child(
                     div()
                         .pl_10()
                         .child(if all { "No tables" } else { "No tables match" }),
                 )
             })
-            .when(tables.len() > limit, |group| {
+            .when(opened && tables.len() > limit, |group| {
                 group.child(
                     row(cx, SharedString::from(format!("more:{db}")), 3.)
                         .child("Show more")
@@ -655,6 +975,172 @@ impl Explorer {
                             }
                         })),
                 )
+            });
+        let views_opened = !catalog.collapsed_views || !filter.is_empty();
+        let folder = db.to_owned();
+        let views = catalog
+            .views
+            .iter()
+            .filter(|name| all || name.to_lowercase().contains(filter))
+            .take(limit + 1)
+            .collect::<Vec<_>>();
+        let more_views = db.to_owned();
+        let triggers: Vec<String> = catalog.triggers.values().flatten().cloned().collect();
+        let view_owner = cx.weak_entity();
+        let view_db = db.to_owned();
+        group
+            .child(
+                row(cx, SharedString::from(format!("views:{db}")), 2.)
+                    .child(chevron(views_opened))
+                    .child(icon(IconName::Folder).text_color(cx.theme().link))
+                    .child(format!("Views  {}", catalog.views.len()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(node) = this.catalogs.get_mut(&folder) {
+                            node.collapsed_views = !node.collapsed_views;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .when(views_opened, |group| {
+                group.children(views.iter().take(limit).map(|name| {
+                    let sql = format!("SELECT * FROM {}.{};", quote_ident(db), quote_ident(name));
+                    let object = actions::Object::View(view_db.clone(), (*name).clone());
+                    let owner = view_owner.clone();
+                    row(cx, SharedString::from(format!("view:{db:?}:{name:?}")), 3.)
+                        .child(icon(IconName::Table2).text_color(cx.theme().link))
+                        .child(div().truncate().child((*name).clone()))
+                        .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                            if event.click_count() >= 2 || matches!(event, ClickEvent::Keyboard(_))
+                            {
+                                cx.emit(Event::NewConsole(sql.clone()));
+                            }
+                        }))
+                        .context_menu(move |menu, _, _| {
+                            actions::menu(menu, &owner, object.clone(), mutation_busy, engine)
+                        })
+                }))
+            })
+            .when(views_opened && views.is_empty(), |group| {
+                group.child(
+                    div()
+                        .pl_10()
+                        .child(if all { "No views" } else { "No views match" }),
+                )
+            })
+            .when(views_opened && views.len() > limit, |group| {
+                group.child(
+                    row(cx, SharedString::from(format!("more-views:{db}")), 3.)
+                        .child("Show more")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(node) = this.catalogs.get_mut(&more_views) {
+                                node.extra += 200;
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+            .child(self.object_group(db, "Triggers", "TRIGGER", &triggers, filter, cx))
+            .child(self.object_group(db, "Functions", "FUNCTION", &catalog.functions, filter, cx))
+            .child(self.object_group(
+                db,
+                "Procedures",
+                "PROCEDURE",
+                &catalog.procedures,
+                filter,
+                cx,
+            ))
+            .child(self.object_group(db, "Events", "EVENT", &catalog.events, filter, cx))
+    }
+
+    fn object_group(
+        &self,
+        db: &str,
+        label: &'static str,
+        kind: &'static str,
+        items: &[String],
+        filter: &str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use gpui_kit::assets::IconName;
+        let opened = self.catalogs[db].expanded_objects.contains(label) || !filter.is_empty();
+        let database = db.to_owned();
+        let all = filter.is_empty() || db.to_lowercase().contains(filter);
+        let owner = cx.weak_entity();
+        let busy = self.locked
+            || self.selecting
+            || !self.connect_allowed
+            || self
+                .connection
+                .as_ref()
+                .is_some_and(|c| c.session.read_only());
+        let item_color = match kind {
+            "TRIGGER" => cx.theme().danger,
+            "FUNCTION" => cx.theme().success,
+            "PROCEDURE" => cx.theme().warning,
+            _ => cx.theme().link,
+        };
+        let engine = self.connection.as_ref().map(|c| c.info.engine);
+        v_flex()
+            .w_full()
+            .child(
+                row(
+                    cx,
+                    SharedString::from(format!("object-group:{db:?}:{label}")),
+                    2.,
+                )
+                .child(chevron(opened))
+                .child(icon(IconName::Folder).text_color(cx.theme().link))
+                .child(format!("{label}  {}", items.len()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(catalog) = this.catalogs.get_mut(&database) {
+                        if !catalog.expanded_objects.remove(label) {
+                            catalog.expanded_objects.insert(label);
+                        }
+                        cx.notify();
+                    }
+                })),
+            )
+            .when(opened, |group| {
+                group.children(
+                    items
+                        .iter()
+                        .filter(|name| all || name.to_lowercase().contains(filter))
+                        .map(|name| {
+                            let owner = owner.clone();
+                            let object = match kind {
+                                "TRIGGER" => actions::Object::Trigger(db.to_owned(), name.clone()),
+                                "FUNCTION" => {
+                                    actions::Object::Function(db.to_owned(), name.clone())
+                                }
+                                "PROCEDURE" => {
+                                    actions::Object::Procedure(db.to_owned(), name.clone())
+                                }
+                                _ => actions::Object::Event(db.to_owned(), name.clone()),
+                            };
+                            let sql = format!(
+                                "SHOW CREATE {kind} {}.{};",
+                                quote_ident(db),
+                                quote_ident(name)
+                            );
+                            row(
+                                cx,
+                                SharedString::from(format!("object:{db:?}:{kind}:{name:?}")),
+                                3.,
+                            )
+                            .child(icon(IconName::Table2).text_color(item_color))
+                            .child(div().truncate().child(name.clone()))
+                            .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                                if event.click_count() >= 2
+                                    || matches!(event, ClickEvent::Keyboard(_))
+                                {
+                                    cx.emit(Event::NewConsole(sql.clone()));
+                                }
+                            }))
+                            .context_menu(move |menu, _, _| {
+                                actions::menu(menu, &owner, object.clone(), busy, engine)
+                            })
+                        }),
+                )
             })
     }
 
@@ -664,6 +1150,9 @@ impl Explorer {
         let show = !self.collapsed || !filter.is_empty();
         let active = connection.database.clone();
         let busy = self.locked || self.selecting;
+        let databases = connection.info.databases.clone();
+        let hidden = self.hidden.clone();
+        let count = databases.iter().filter(|db| !hidden.contains(*db)).count();
         let source = row(cx, "source", 0.)
             .child(chevron(show))
             .child(icon(gpui_kit::assets::IconName::Database))
@@ -672,17 +1161,55 @@ impl Explorer {
                 this.collapsed = !this.collapsed;
                 cx.notify()
             }))
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, window, cx| {
                 let active = active.clone();
                 let unavailable = active.is_none() || busy;
-                menu.item(item(&owner, "Connection settings", |_, _, cx| {
+                let databases = databases.clone();
+                let target = owner.clone();
+                menu.submenu(
+                    format!("Databases {count}/{}", databases.len()),
+                    window,
+                    cx,
+                    move |mut menu, _, menu_cx| {
+                        let submenu = menu_cx.weak_entity();
+                        for db in &databases {
+                            let name = db.clone();
+                            let target = target.clone();
+                            let submenu = submenu.clone();
+                            menu = menu.item(PopupMenuItem::element(move |_, cx| {
+                                let visible = target
+                                    .upgrade()
+                                    .is_some_and(|owner| !owner.read(cx).hidden.contains(&name));
+                                let target = target.clone();
+                                let name = name.clone();
+                                let submenu = submenu.clone();
+                                Checkbox::new(SharedString::from(format!(
+                                    "database-visibility:{name}"
+                                )))
+                                .label(name.clone())
+                                .checked(visible)
+                                .on_click(
+                                    move |checked, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = target.update(cx, |this, cx| {
+                                            this.visibility(name.clone(), *checked, cx)
+                                        });
+                                        let _ = submenu.update(cx, |_, cx| cx.notify());
+                                    },
+                                )
+                            }));
+                        }
+                        menu
+                    },
+                )
+                .item(item(&owner, "Connection settings", |_, _, cx| {
                     cx.emit(Event::Manage)
                 }))
                 .item(item(&owner, "New SQL console", |_, _, cx| {
                     cx.emit(Event::NewConsole(String::new()))
                 }))
                 .item(
-                    item(&owner, "Refresh tables", move |this, _, cx| {
+                    item(&owner, "Refresh database objects", move |this, _, cx| {
                         if let Some(db) = &active {
                             this.load(db.clone(), false, cx)
                         }
@@ -701,74 +1228,48 @@ impl Explorer {
             .iter()
             .filter(|name| !self.hidden.contains(*name))
             .collect::<Vec<_>>();
-        let count = visible.len();
         let matches = visible
             .into_iter()
             .filter(|db| {
                 filter.is_empty()
                     || db.to_lowercase().contains(&filter)
                     || self.catalogs.get(*db).is_some_and(|c| {
-                        c.tables.iter().any(|t| t.to_lowercase().contains(&filter))
+                        c.tables
+                            .iter()
+                            .chain(&c.views)
+                            .chain(&c.functions)
+                            .chain(&c.procedures)
+                            .chain(&c.events)
+                            .chain(c.triggers.values().flatten())
+                            .any(|t| t.to_lowercase().contains(&filter))
                     })
             })
             .collect::<Vec<_>>();
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .child(
-                row(cx, "select-databases", 0.)
-                    .child(chevron(self.selector))
-                    .child(format!("Databases {count}/{}", databases.len()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.selector = !this.selector;
-                        cx.notify();
-                    })),
-            )
-            .when(self.selector, |root| {
-                root.child(
-                    v_flex()
-                        .id("visibility")
-                        .max_h(px(170.))
-                        .overflow_y_scroll()
-                        .pl_4()
-                        .gap_2()
-                        .py_2()
-                        .children(databases.iter().enumerate().map(|(index, db)| {
-                            let name = db.clone();
-                            Checkbox::new(("visible", index))
-                                .checked(!self.hidden.contains(db))
-                                .label(db.clone())
-                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                    this.visibility(name.clone(), *checked, cx)
-                                }))
-                        })),
-                )
-            })
-            .child(
-                v_flex()
-                    .id("database-tree")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(source)
-                    .when(show, |root| {
-                        root.children(matches.iter().map(|db| {
-                            self.database_row(
-                                db,
-                                connection.database.as_ref() == Some(*db),
-                                &filter,
-                                cx,
-                            )
+        v_flex().flex_1().min_h_0().child(
+            v_flex()
+                .id("database-tree")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(source)
+                .when(show, |root| {
+                    root.children(matches.iter().map(|db| {
+                        self.database_row(
+                            db,
+                            connection.database.as_ref() == Some(*db),
+                            &filter,
+                            cx,
+                        )
+                    }))
+                    .when(matches.is_empty(), |root| {
+                        root.child(div().px_3().child(if filter.is_empty() {
+                            "No databases available."
+                        } else {
+                            "No loaded objects match."
                         }))
-                        .when(matches.is_empty(), |root| {
-                            root.child(div().px_3().child(if filter.is_empty() {
-                                "No databases available."
-                            } else {
-                                "No loaded objects match."
-                            }))
-                        })
-                    }),
-            )
+                    })
+                }),
+        )
     }
 }
 
@@ -790,9 +1291,9 @@ impl Render for Explorer {
                     .pr_1()
                     .child(crate::appearance::section("Databases", cx))
                     .child(div().flex_1())
-                    .when(self.connection.is_some(), |bar| {
+                    .when(self.connection.as_ref().is_some(), |bar| {
                         bar.child(
-                            tool("refresh", "Refresh tables", IconName::RefreshCw)
+                            tool("refresh", "Refresh database objects", IconName::RefreshCw)
                                 .disabled(busy || active.is_none())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(db) = &active {
@@ -813,7 +1314,7 @@ impl Render for Explorer {
                             .dropdown_menu(move |menu, _, _| panel_menu(menu, &panel)),
                     ),
             )
-            .map(|root| match &self.connection {
+            .map(|root| match self.connection.as_ref() {
                 Some(connection) => root
                     .child(
                         div().py_2().child(
@@ -822,7 +1323,7 @@ impl Render for Explorer {
                                     icon(IconName::Search).text_color(cx.theme().muted_foreground),
                                 )
                                 .cleanable(true)
-                                .aria_label("Find database or table"),
+                                .aria_label("Find database, table or view"),
                         ),
                     )
                     .child(self.tree(connection, cx)),

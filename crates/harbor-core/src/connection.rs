@@ -4,14 +4,36 @@ use mysql::{Conn, OptsBuilder};
 use serde::Serialize;
 use std::time::Duration;
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DatabaseEngine {
     MySql,
     MariaDb,
 }
 
-#[derive(Serialize)]
+impl DatabaseEngine {
+    pub fn drop_check_keyword(self) -> &'static str {
+        match self {
+            Self::MariaDb => "CONSTRAINT",
+            Self::MySql => "CHECK",
+        }
+    }
+
+    pub fn uses_ignored_indexes(self) -> bool {
+        matches!(self, Self::MariaDb)
+    }
+
+    pub(crate) fn client_tool(self, restore: bool) -> &'static str {
+        match (self, restore) {
+            (Self::MariaDb, true) => "mariadb",
+            (Self::MariaDb, false) => "mariadb-dump",
+            (Self::MySql, true) => "mysql",
+            (Self::MySql, false) => "mysqldump",
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionInfo {
     pub profile_name: String,
@@ -54,10 +76,13 @@ pub(crate) fn connection_options(
         .compress(profile.compression.then(mysql::Compression::default))
         .tcp_keepalive_time_ms(profile.tcp_keepalive_seconds.map(|seconds| seconds * 1000))
         .init(
-            (!profile.init_sql.trim().is_empty())
-                .then(|| profile.init_sql.clone())
-                .into_iter()
-                .collect::<Vec<_>>(),
+            if profile.read_only {
+                Some("SET SESSION TRANSACTION READ ONLY".to_owned())
+            } else {
+                (!profile.init_sql.trim().is_empty()).then(|| profile.init_sql.clone())
+            }
+            .into_iter()
+            .collect::<Vec<_>>(),
         )
         .ssl_opts(tls)
         .tcp_connect_timeout(Some(Duration::from_secs(profile.connect_timeout_seconds)))
@@ -74,7 +99,7 @@ pub(crate) fn open_connection(
     profile: &ConnectionProfile,
     options: mysql::Opts,
 ) -> Result<(Conn, ConnectionInfo), crate::error::DatabaseError> {
-    let mut connection = Conn::new(options)?;
+    let mut connection = Conn::new(options).map_err(crate::error::DatabaseError::Connection)?;
     let version: String = connection
         .query_first("SELECT VERSION()")?
         .ok_or("The server did not return its version")?;
@@ -134,6 +159,8 @@ mod tests {
             socket_path: String::new(),
             tls_client_cert_path: String::new(),
             tls_client_key_path: String::new(),
+            production: false,
+            read_only: false,
             compression: false,
             tcp_keepalive_seconds: None,
             init_sql: String::new(),

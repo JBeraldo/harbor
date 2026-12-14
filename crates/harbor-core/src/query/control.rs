@@ -1,7 +1,10 @@
 use crate::error::DatabaseError;
 use mysql::prelude::Queryable;
 use mysql::{Conn, Opts, OptsBuilder};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -11,6 +14,8 @@ pub struct Queries {
 }
 
 struct Running {
+    cancelled: AtomicBool,
+    deadline: Option<Instant>,
     state: Mutex<Progress>,
     wake: Condvar,
 }
@@ -59,10 +64,31 @@ impl Queries {
         })
     }
 
+    // A transfer may legitimately run for hours. Its connection retains the
+    // profile's per-I/O timeouts. Only console queries have a wall-clock deadline.
+    pub(crate) fn begin_transfer(
+        self: &Arc<Self>,
+        id: String,
+        options: Opts,
+    ) -> Result<Job, DatabaseError> {
+        self.reserve(id, None, move |connection_id| {
+            kill_query(options.clone(), connection_id)
+        })
+    }
+
     fn begin_with(
         self: &Arc<Self>,
         id: String,
         timeout: Duration,
+        kill: impl Fn(u32) -> Result<(), String> + Send + 'static,
+    ) -> Result<Job, DatabaseError> {
+        self.reserve(id, Some(timeout), kill)
+    }
+
+    fn reserve(
+        self: &Arc<Self>,
+        id: String,
+        timeout: Option<Duration>,
         kill: impl Fn(u32) -> Result<(), String> + Send + 'static,
     ) -> Result<Job, DatabaseError> {
         let mut active = self.active.lock().map_err(|error| error.to_string())?;
@@ -70,13 +96,16 @@ impl Queries {
             return Err(DatabaseError::Busy);
         }
         let running = Arc::new(Running {
+            cancelled: AtomicBool::new(false),
+            deadline: timeout.and_then(|duration| Instant::now().checked_add(duration)),
             state: Mutex::default(),
             wake: Condvar::new(),
         });
         let watched = Arc::clone(&running);
+
         let worker = thread::Builder::new()
             .name("query-cancellation".into())
-            .spawn(move || watch(watched, timeout, kill))
+            .spawn(move || watch(watched, kill))
             .map_err(|error| error.to_string())?;
         *active = Some((id, Arc::clone(&running)));
         Ok(Job {
@@ -91,6 +120,7 @@ impl Queries {
         if let Some((_, running)) = active.as_ref().filter(|(active_id, _)| active_id == id) {
             let mut progress = running.state.lock().map_err(|error| error.to_string())?;
             if !progress.finished {
+                running.cancelled.store(true, Ordering::Relaxed);
                 progress.reason.get_or_insert(StopReason::Cancelled);
                 running.wake.notify_all();
             }
@@ -100,12 +130,20 @@ impl Queries {
 }
 
 impl Job {
+    pub(crate) fn cancellation(&self) -> &AtomicBool {
+        &self.running.cancelled
+    }
+
     pub fn attach(&self, connection_id: u32) -> Result<(), DatabaseError> {
         let mut progress = self
             .running
             .state
             .lock()
             .map_err(|error| error.to_string())?;
+        // The worker may not have been scheduled yet when the queue deadline expires.
+        if self.running.deadline.is_some_and(|d| Instant::now() >= d) {
+            progress.reason.get_or_insert(StopReason::Timeout);
+        }
         if let Some(reason) = progress.reason {
             return Err(reason.into());
         }
@@ -164,8 +202,8 @@ impl From<StopReason> for DatabaseError {
     }
 }
 
-fn watch(running: Arc<Running>, timeout: Duration, kill: impl Fn(u32) -> Result<(), String>) {
-    let deadline = Instant::now() + timeout;
+fn watch(running: Arc<Running>, kill: impl Fn(u32) -> Result<(), String>) {
+    let deadline = running.deadline;
     loop {
         let Ok(mut progress) = running.state.lock() else {
             return;
@@ -173,13 +211,19 @@ fn watch(running: Arc<Running>, timeout: Duration, kill: impl Fn(u32) -> Result<
         if progress.finished {
             return;
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             progress.reason.get_or_insert(StopReason::Timeout);
         }
         if progress.reason.is_some() {
             if let Some(connection_id) = progress.connection_id {
                 drop(progress);
-                let _ = kill(connection_id);
+                let result = kill(connection_id);
+                crate::diagnostics::cancellation(result.is_ok());
+                // Transfer loops also check the flag. Never repeatedly interrupt
+                // the rollback of a partially completed import.
+                if deadline.is_none() {
+                    return;
+                }
                 let Ok(progress) = running.state.lock() else {
                     return;
                 };
@@ -197,11 +241,15 @@ fn watch(running: Arc<Running>, timeout: Duration, kill: impl Fn(u32) -> Result<
             {
                 return;
             }
-        } else if running
-            .wake
-            .wait_timeout(progress, deadline.saturating_duration_since(Instant::now()))
-            .is_err()
-        {
+        } else if let Some(deadline) = deadline {
+            if running
+                .wake
+                .wait_timeout(progress, deadline.saturating_duration_since(Instant::now()))
+                .is_err()
+            {
+                return;
+            }
+        } else if running.wake.wait(progress).is_err() {
             return;
         }
     }
@@ -243,6 +291,36 @@ mod tests {
         job.attach(7).unwrap();
         assert_eq!(receive.recv_timeout(Duration::from_secs(1)).unwrap(), 7);
         assert!(matches!(job.finish(), Err(DatabaseError::Timeout)));
+    }
+
+    #[test]
+    fn expired_queue_deadline_never_starts_a_query() {
+        let slot = Arc::new(Queries::default());
+        let job = slot
+            .begin_with("expired".into(), Duration::ZERO, |_| panic!("not attached"))
+            .unwrap();
+        assert!(matches!(job.attach(42), Err(DatabaseError::Timeout)));
+    }
+
+    #[test]
+    fn transfer_cancellation_does_not_hold_the_slot_during_network_io() {
+        let slot = Arc::new(Queries::default());
+        let (started, wait) = mpsc::channel();
+        let (finish, release) = mpsc::channel();
+        let job = slot
+            .reserve("transfer".into(), None, move |id| {
+                started.send(id).unwrap();
+                release.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        job.attach(42).unwrap();
+        slot.cancel("transfer").unwrap();
+        assert_eq!(wait.recv_timeout(Duration::from_secs(1)).unwrap(), 42);
+        assert!(slot.active.try_lock().is_ok());
+        finish.send(()).unwrap();
+        assert!(matches!(job.finish(), Err(DatabaseError::Cancelled)));
+        assert!(wait.try_recv().is_err());
     }
 
     #[test]

@@ -17,7 +17,7 @@ fn message(batch: &QueryBatch, warning: Option<String>) -> String {
                 i + 1,
                 result.rows.len(),
                 if result.truncated {
-                    " (first 500 shown)"
+                    " (preview limited)"
                 } else {
                     ""
                 }
@@ -43,7 +43,7 @@ impl Console {
         };
         let id = Uuid::new_v4().to_string();
         let job = match connection.session.begin_query(id.clone()) {
-            Ok(job) => job,
+            Ok(job) => job.with_preview_budget(crate::appearance::settings(cx).preview_budget),
             Err(e) => return self.warn(e.to_string(), cx),
         };
         let mut context = connection.info.profile_name.clone();
@@ -58,7 +58,7 @@ impl Console {
             ..Default::default()
         });
         self.panel = None;
-        self.running = Some(id);
+        self.running = Some(id.clone());
         self.show_output = true;
         self.show_grid = self.results.is_some();
         if let Some(previous) = &mut self.results {
@@ -68,15 +68,19 @@ impl Console {
         cx.emit(Event::Changed);
         cx.notify();
         let store = self.history_store.clone();
-        let task = cx.background_spawn(async move {
-            let history = store.record(sql.clone());
-            let start = Instant::now();
-            let response = job.execute(&sql);
-            (history, response, start.elapsed().as_millis())
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let (history, response, duration) = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+        crate::background::run(
+            window,
+            cx,
+            move || {
+                let history = store.record(sql.clone());
+                let start = Instant::now();
+                let response = job.execute(&sql);
+                (history, response, start.elapsed().as_millis())
+            },
+            move |this, (history, response, duration), window, cx| {
+                if this.running.as_ref() != Some(&id) {
+                    return;
+                }
                 this.running = None;
                 this.cancelling = false;
                 match history {
@@ -86,9 +90,8 @@ impl Console {
                 this.finished(response, duration, window, cx);
                 cx.emit(Event::Changed);
                 cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn finished(
@@ -239,6 +242,74 @@ impl Console {
         })
         .detach();
         self.inspector = Some(view);
+    }
+
+    pub(super) fn stream(&mut self, ext: &'static str, cx: &mut Context<Self>) {
+        if self.busy() || self.locked || !self.database_known {
+            return;
+        }
+        let Some(conn) = self.connection.clone() else {
+            return;
+        };
+        let sql = self.selected_sql(cx);
+        if let Err(e) = sql::explain(&sql) {
+            return self.warn(e, cx);
+        }
+        let safe = self.spreadsheet_safe;
+        self.exporting = true;
+        cx.emit(Event::Changed);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let file = rfd::AsyncFileDialog::new()
+                .add_filter(ext.to_uppercase(), &[ext])
+                .set_file_name(format!("query-result.{ext}"))
+                .save_file()
+                .await;
+            let id = Uuid::new_v4().to_string();
+            let job = this.update(cx, |this, cx| {
+                this.exporting = false;
+                cx.emit(Event::Changed);
+                cx.notify();
+                let file = file?;
+                if !file
+                    .path()
+                    .extension()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(ext))
+                {
+                    this.warn(format!("Select a .{ext} file."), cx);
+                    return None;
+                }
+                match conn.session.begin_query(id.clone()) {
+                    Ok(job) => {
+                        this.running = Some(id.clone());
+                        cx.emit(Event::Message("Streaming query to file…".into()));
+                        Some((job, file))
+                    }
+                    Err(e) => {
+                        this.warn(e.to_string(), cx);
+                        None
+                    }
+                }
+            });
+            let Ok(Some((job, file))) = job else { return };
+            let result = cx
+                .background_spawn(async move { job.run_to_file(&sql, file.path(), safe) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.running.as_ref() != Some(&id) {
+                    return;
+                }
+                this.running = None;
+                this.cancelling = false;
+                match result {
+                    Ok(n) => cx.emit(Event::Message(format!("Exported {n} rows"))),
+                    Err(e) => this.warn(e.to_string(), cx),
+                }
+                cx.emit(Event::Changed);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn export(&mut self, cx: &mut Context<Self>) {

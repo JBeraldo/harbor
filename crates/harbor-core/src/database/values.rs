@@ -187,7 +187,13 @@ pub(crate) fn is_binary_column(column_type: ColumnType, character_set: u16) -> b
 pub(super) fn is_display_truncated(value: &Value, binary: bool) -> bool {
     match value {
         Value::Bytes(bytes) if binary => bytes.len() > MAX_BINARY_BYTES,
-        Value::Bytes(bytes) => String::from_utf8_lossy(bytes).chars().count() > MAX_CELL_CHARS,
+        Value::Bytes(bytes) => {
+            bytes.len() > MAX_CELL_CHARS * 4
+                || String::from_utf8_lossy(bytes)
+                    .chars()
+                    .nth(MAX_CELL_CHARS)
+                    .is_some()
+        }
         _ => false,
     }
 }
@@ -246,7 +252,8 @@ pub(crate) fn display_value(value: &Value, binary: bool) -> String {
         Value::NULL => "NULL".to_owned(),
         Value::Bytes(bytes) if binary => format_binary(bytes),
         Value::Bytes(bytes) => {
-            let text = String::from_utf8_lossy(bytes);
+            // One extra scalar ensures the ellipsis decision is correct at a split boundary.
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min((MAX_CELL_CHARS + 1) * 4)]);
             truncate_chars(&text, MAX_CELL_CHARS)
         }
         Value::Int(number) => number.to_string(),

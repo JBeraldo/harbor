@@ -24,9 +24,8 @@ struct Form {
     choices: Vec<(&'static str, &'static [&'static str], usize)>,
 }
 
-fn q(value: &str) -> String {
-    format!("`{}`", value.replace('`', "``"))
-}
+use harbor_core::sql::quote_identifier as q;
+
 fn target(spec: &TableSpec) -> String {
     format!("{}.{}", q(&spec.database), q(&spec.table))
 }
@@ -571,46 +570,46 @@ impl TableView {
                 );
             }
             content = content.child(heading);
-            if schema.section == Section::Options {
-                if let Some(d) = details {
-                    let values = [
-                        ("Engine", d.engine.as_deref().unwrap_or("—")),
-                        ("Collation", d.collation.as_deref().unwrap_or("—")),
-                        (
-                            "Next auto-increment",
-                            d.auto_increment.as_deref().unwrap_or("—"),
-                        ),
-                        ("Row format", d.row_format.as_deref().unwrap_or("—")),
-                        (
-                            "Create options",
-                            if d.create_options.is_empty() {
-                                "—"
-                            } else {
-                                &d.create_options
-                            },
-                        ),
-                    ];
-                    content = content.child(
-                        h_flex()
-                            .gap_4()
-                            .flex_wrap()
-                            .p_4()
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.6))
-                            .children(values.into_iter().map(|(label, value)| {
-                                v_flex()
-                                    .gap_1()
-                                    .min_w(px(140.))
-                                    .child(hint(cx, label))
-                                    .child(
-                                        div()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .child(value.to_owned()),
-                                    )
-                            })),
-                    );
-                }
+            if schema.section == Section::Options
+                && let Some(d) = details
+            {
+                let values = [
+                    ("Engine", d.engine.as_deref().unwrap_or("—")),
+                    ("Collation", d.collation.as_deref().unwrap_or("—")),
+                    (
+                        "Next auto-increment",
+                        d.auto_increment.as_deref().unwrap_or("—"),
+                    ),
+                    ("Row format", d.row_format.as_deref().unwrap_or("—")),
+                    (
+                        "Create options",
+                        if d.create_options.is_empty() {
+                            "—"
+                        } else {
+                            &d.create_options
+                        },
+                    ),
+                ];
+                content = content.child(
+                    h_flex()
+                        .gap_4()
+                        .flex_wrap()
+                        .p_4()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .children(values.into_iter().map(|(label, value)| {
+                            v_flex()
+                                .gap_1()
+                                .min_w(px(140.))
+                                .child(hint(cx, label))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(value.to_owned()),
+                                )
+                        })),
+                );
             }
             if let Some(form) = &schema.form {
                 content = content.child(self.form_view(form, schema.section, cx));

@@ -8,14 +8,16 @@ mod values;
 
 pub use mutations::{CellUpdate, ChangePreview, RowChange, TableChangeRequest};
 pub use pagination::{EqualityFilter, PageCursor, TablePageQuery};
-pub use results::{QueryBatch, QueryResults};
+pub use results::{PreviewBudget, QueryBatch, QueryResults};
 pub use values::{DateValue, SqlValue, TimeValue};
 
 pub(crate) use mutations::{
     apply_table_changes_isolated, ensure_transactional_table, preview_table_changes,
 };
 pub(crate) use pagination::{read_table_page, table_select};
+#[cfg(test)]
 pub(crate) use results::run_query_batch;
+pub(crate) use results::run_with_budget;
 pub(crate) use values::{display_value, hash_row, is_binary_column};
 #[cfg(test)]
 pub(crate) use {mutations::apply_table_changes, pagination::filter_table_page};

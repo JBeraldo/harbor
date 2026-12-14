@@ -1,6 +1,7 @@
 mod control;
 mod export;
 mod import;
+pub(crate) mod stream;
 #[cfg(test)]
 mod tests;
 

@@ -67,7 +67,6 @@ pub(super) struct InsertForm {
 pub(super) enum ChangePanel {
     Cell(CellForm),
     Insert(InsertForm),
-    Delete(Vec<usize>),
     Review(TableChangeRequest, Vec<ChangePreview>),
 }
 
@@ -89,6 +88,9 @@ fn modes(col: &ColumnInfo, duplicate: bool, primary: bool) -> Vec<Mode> {
 
 impl TableView {
     fn editable(&self, r: usize, c: usize) -> bool {
+        if self.recovered.is_some() || self.connection.session.read_only() {
+            return false;
+        }
         let Some(data) = &self.data else { return false };
         let Some(name) = data.columns.get(c) else {
             return false;
@@ -173,6 +175,9 @@ impl TableView {
     }
 
     pub(super) fn toggle_delete(&mut self, rows: &[usize], cx: &mut Context<Self>) {
+        if self.locked() || self.connection.session.read_only() {
+            return;
+        }
         let Some(data) = &self.data else { return };
         for &r in rows {
             if let Some(id) = identity(data, r) {
@@ -404,7 +409,7 @@ impl TableView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locked() {
+        if self.locked() || self.connection.session.read_only() {
             return;
         }
         let (Some(data), Some(meta)) = (&self.data, &self.metadata) else {

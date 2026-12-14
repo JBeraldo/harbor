@@ -255,3 +255,155 @@ async fn recovery_writes_drafts_and_rolls_back_a_failed_setting_change(cx: &mut 
         assert!(!workspace.read(cx).prompting);
     });
 }
+
+#[gpui_kit::test]
+fn bulk_close_uses_the_context_tab_as_the_boundary(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    for (direction, expected) in [
+        (CloseTabs::Left, vec![1, 2, 3]),
+        (CloseTabs::Right, vec![0, 1]),
+        (CloseTabs::Others, vec![1]),
+        (CloseTabs::All, vec![]),
+    ] {
+        let mut workspace = None;
+        let handle = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| Workspace::new(false, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            workspace.update(cx, |this, cx| {
+                for _ in 0..3 {
+                    this.new_console(String::new(), None, window, cx);
+                }
+                let ids: Vec<String> = this.tabs.iter().map(|tab| tab.id().to_owned()).collect();
+                this.request_close_group(&ids[1], direction, window, cx);
+                let remaining: Vec<&str> = this.tabs.iter().map(|tab| tab.id()).collect();
+                let expected: Vec<&str> = expected.iter().map(|i| ids[*i].as_str()).collect();
+                assert_eq!(remaining, expected);
+                assert!(this.active.is_empty() || remaining.contains(&this.active.as_str()));
+            });
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+#[ignore = "requires disposable MYSQL_TEST_URL"]
+async fn transaction_bar_controls_the_shared_transaction(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestAppContextExt;
+    use harbor_core::{
+        connection::{ConnectionInfo, DatabaseEngine},
+        session::DatabaseSession,
+    };
+    use std::{sync::Arc, time::Duration};
+    let opts = mysql::Opts::from_url(&std::env::var("MYSQL_TEST_URL").unwrap()).unwrap();
+    let database = opts.get_db_name().map(str::to_owned);
+    let session = Arc::new(DatabaseSession::from_options(opts.clone()).unwrap());
+    let connection = Connection {
+        profile_id: "test".into(),
+        info: Arc::new(ConnectionInfo {
+            profile_name: "Test".into(),
+            host: opts.get_ip_or_hostname().into_owned(),
+            port: opts.get_tcp_port(),
+            engine: DatabaseEngine::MySql,
+            databases: database.iter().cloned().collect(),
+            selected_database: database.clone(),
+        }),
+        database,
+        session: session.clone(),
+    };
+    cx.update(crate::init);
+    let mut workspace = None;
+    let handle = cx.add_window(|w, cx| {
+        let view = cx.new(|cx| Workspace::new(false, w, cx));
+        workspace = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.close_all_dialogs(cx);
+        workspace.update(cx, |this, cx| {
+            this.handle(Event::Connected(connection), w, cx)
+        });
+    })
+    .unwrap();
+    // from_options starts with unknown transaction state until the first query.
+    cx.update_window(handle.into(), |_, w, cx| {
+        workspace.update(cx, |this, cx| {
+            this.handle(Event::RequestDisconnect, w, cx);
+            assert!(this.prompting);
+        });
+    })
+    .unwrap();
+    cx.simulate_prompt_answer("Cancel");
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        !workspace.read(cx).prompting
+    })
+    .await;
+    cx.update(|cx| assert!(workspace.read(cx).connection.is_some()));
+    session
+        .begin_query("state".into())
+        .unwrap()
+        .execute("SELECT 1")
+        .unwrap();
+    cx.update(|cx| workspace.update(cx, |_, cx| cx.notify()));
+    // A connected table tab hides the entire group. Returning to SQL restores it.
+    cx.update_window(handle.into(), |_, w, cx| {
+        let console = workspace.read(cx).active.clone();
+        workspace.update(cx, |this, cx| {
+            this.open_table(
+                TableSpec {
+                    database: "information_schema".into(),
+                    table: "TABLES".into(),
+                    ..Default::default()
+                },
+                None,
+                w,
+                cx,
+            );
+            assert!(matches!(this.active_tab(), Some(Tab::Table { .. })));
+        });
+        w.render_frame(cx);
+        for id in [
+            "session-actions",
+            "begin-transaction",
+            "rollback-transaction",
+            "commit-transaction",
+        ] {
+            assert!(w.try_find(id).is_none());
+        }
+        workspace.update(cx, |this, cx| this.select(console, false, cx));
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        !workspace.read(cx).busy(cx)
+    })
+    .await;
+    for (action, active) in [
+        ("begin-transaction", true),
+        ("rollback-transaction", false),
+        ("begin-transaction", true),
+        ("commit-transaction", false),
+    ] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            for id in [
+                "begin-transaction",
+                "commit-transaction",
+                "rollback-transaction",
+            ] {
+                assert!(w.within("transaction-bar").find(id).visible());
+            }
+            w.within("transaction-bar").click(action, cx);
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            !workspace.read(cx).database_busy
+        })
+        .await;
+        assert_eq!(session.transaction().active, Some(active));
+    }
+}

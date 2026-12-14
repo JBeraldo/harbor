@@ -60,7 +60,7 @@ pub fn apply_table_changes_isolated(
 ) -> Result<usize, DatabaseError> {
     // A console may own an open transaction. START TRANSACTION on that session
     // would implicitly commit it, including when a grid change later fails.
-    let mut connection = Conn::new(options)?;
+    let mut connection = Conn::new(options).map_err(DatabaseError::Connection)?;
     apply_table_changes(&mut connection, request)
 }
 

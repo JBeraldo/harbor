@@ -59,6 +59,9 @@ pub(super) struct Session {
     pub tab_order: Vec<String>,
     pub tables: Vec<(String, TableSpec)>,
     pub recover: bool,
+    pub recover_rows: bool,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub staged: std::collections::BTreeMap<String, crate::tables::RowDraft>,
     pub layout: Layout,
 }
 
@@ -71,6 +74,9 @@ impl Session {
         state
             .tables
             .retain(|(_, t)| matches!(t.page_size, 50 | 100 | 250 | 500));
+        if !state.recover_rows {
+            state.staged.clear();
+        }
         if !state.recover {
             for doc in &mut state.documents {
                 doc.draft = None;

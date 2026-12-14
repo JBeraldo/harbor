@@ -8,7 +8,9 @@ use gpui_kit::{
 };
 mod changes;
 mod completion;
+mod recovery;
 mod schema;
+pub(crate) use recovery::RowDraft;
 mod transfer;
 
 use crate::{
@@ -69,11 +71,13 @@ pub struct TableView {
     grid: Option<Entity<Grid>>,
     selected: Vec<usize>,
     changes: Changes,
+    recovered: Option<RowDraft>,
     inspection: Option<Inspection>,
     dock_right: bool,
     panel: Option<ChangePanel>,
     ddl: Option<Entity<EditorState>>,
     schema: Option<Schema>,
+    session_busy: bool,
     csv: Option<Csv>,
 }
 
@@ -116,11 +120,13 @@ impl TableView {
             grid: None,
             selected: vec![],
             changes: Changes::default(),
+            recovered: None,
             inspection: None,
             dock_right: false,
             panel: None,
             ddl: None,
             schema: None,
+            session_busy: false,
             csv: None,
         };
         if view.spec.ddl {
@@ -138,7 +144,7 @@ impl TableView {
         self.busy.is_some()
     }
     pub fn dirty(&self) -> bool {
-        self.changes.count() > 0
+        self.changes.count() > 0 || self.recovered.is_some()
     }
     pub fn editing(&self) -> bool {
         matches!(
@@ -153,8 +159,21 @@ impl TableView {
         }
     }
 
+    pub fn set_session_busy(&mut self, value: bool, cx: &mut Context<Self>) {
+        if value != self.session_busy {
+            self.session_busy = value;
+            if let Some(grid) = &self.grid {
+                grid.update(cx, |grid, cx| grid.set_disabled(self.locked(), cx));
+            }
+            cx.notify();
+        }
+    }
     fn locked(&self) -> bool {
-        self.busy() || self.panel.is_some() || self.csv.is_some()
+        self.recovered.is_some()
+            || self.session_busy
+            || self.busy()
+            || self.panel.is_some()
+            || self.csv.is_some()
     }
     fn blocked(&self) -> bool {
         self.locked() || self.dirty()
@@ -182,23 +201,18 @@ impl TableView {
         self.busy = Some(status);
         self.error.clear();
         self.changed(cx);
-        let work = cx.background_spawn(async move { task() });
-        cx.spawn_in(window, async move |weak, cx| {
-            let result = work.await;
-            let _ = weak.update_in(cx, |this, window, cx| {
-                this.busy = None;
-                match result {
-                    Ok(value) => done(this, value, window, cx),
-                    Err(error) => {
-                        let error = error.to_string();
-                        cx.emit(Event::Message(error.clone()));
-                        this.error = error;
-                    }
+        crate::background::run(window, cx, task, move |this, result, window, cx| {
+            this.busy = None;
+            match result {
+                Ok(value) => done(this, value, window, cx),
+                Err(error) => {
+                    let error = error.to_string();
+                    cx.emit(Event::Message(error.clone()));
+                    this.error = error;
                 }
-                this.changed(cx);
-            });
-        })
-        .detach();
+            }
+            this.changed(cx);
+        });
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -264,6 +278,7 @@ impl TableView {
                 this.selected.clear();
                 this.filter_completions.update(cx, |list, _| {
                     list.delegate_mut().set_columns(
+                        this.spec.table.clone(),
                         meta.columns
                             .iter()
                             .map(|column| column.name.clone())
@@ -277,7 +292,9 @@ impl TableView {
                     grid.update(cx, |grid, cx| grid.set_data(data, window, cx));
                     grid.clone()
                 } else {
-                    let grid = cx.new(|cx| Grid::new(data, true, window, cx));
+                    let grid = cx.new(|cx| {
+                        Grid::new(data, !this.connection.session.read_only(), window, cx)
+                    });
                     cx.observe(&grid, |_, _, cx| cx.notify()).detach();
                     cx.subscribe_in(&grid, window, |this, _, event, window, cx| {
                         this.grid_event(event, window, cx)
@@ -543,38 +560,59 @@ impl TableView {
                 })
         };
         let owner = cx.weak_entity();
-        let more = action_icon("table-more", "CSV and SQL actions", IconName::Ellipsis)
-            .disabled(self.locked())
-            .dropdown_menu(move |mut menu, _, cx| {
-                let Some(view) = owner.upgrade() else {
-                    return menu;
-                };
-                let blocked = view.read(cx).blocked();
-                for (label, icon, import) in [
-                    ("Import CSV…", IconName::Upload, true),
-                    ("Export CSV…", IconName::Download, false),
-                ] {
-                    let table = owner.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .icon(icon)
-                            .disabled(blocked)
+        let more = action_icon(
+            "table-more",
+            "Import, export and SQL actions",
+            IconName::Ellipsis,
+        )
+        .disabled(self.locked())
+        .dropdown_menu(move |mut menu, _, cx| {
+            let Some(view) = owner.upgrade() else {
+                return menu;
+            };
+            let blocked = view.read(cx).blocked();
+            if view.read(cx).dirty() {
+                let table = owner.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new("Review changes")
+                            .icon(IconName::FileCode)
                             .on_click(move |_, w, cx| {
-                                let _ = table.update(cx, |this, cx| this.choose_csv(import, w, cx));
+                                let _ = table.update(cx, |this, cx| this.review(w, cx));
                             }),
-                    );
-                }
-                menu = menu.separator();
-                for (label, insert) in [("Generate SELECT", false), ("Generate INSERT", true)] {
-                    let table = owner.clone();
-                    menu = menu.item(PopupMenuItem::new(label).icon(IconName::FileCode).on_click(
-                        move |_, _, cx| {
-                            let _ = table.update(cx, |this, cx| this.generate(insert, cx));
-                        },
-                    ));
-                }
-                menu
-            });
+                    )
+                    .separator();
+            }
+            for (label, icon, import, ext) in [
+                ("Import CSV…", IconName::Upload, true, "csv"),
+                ("Export CSV…", IconName::Download, false, "csv"),
+                ("Export JSON…", IconName::Download, false, "json"),
+                ("Export SQL inserts…", IconName::Download, false, "sql"),
+            ] {
+                let table = owner.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(icon)
+                        .disabled(
+                            blocked || (import && view.read(cx).connection.session.read_only()),
+                        )
+                        .on_click(move |_, w, cx| {
+                            let _ = table
+                                .update(cx, |this, cx| this.choose_transfer(import, ext, w, cx));
+                        }),
+                );
+            }
+            menu = menu.separator();
+            for (label, insert) in [("Generate SELECT", false), ("Generate INSERT", true)] {
+                let table = owner.clone();
+                menu = menu.item(PopupMenuItem::new(label).icon(IconName::FileCode).on_click(
+                    move |_, _, cx| {
+                        let _ = table.update(cx, |this, cx| this.generate(insert, cx));
+                    },
+                ));
+            }
+            menu
+        });
         row()
             .id("table-header")
             .h(px(48.))
@@ -610,7 +648,10 @@ impl TableView {
                     ),
             )
             .when(data, |bar| {
-                bar.child(self.row_actions(cx)).child(
+                bar.when(!self.connection.session.read_only(), |b| {
+                    b.child(self.row_actions(cx))
+                })
+                .child(
                     action_icon("refresh", "Refresh table", IconName::RefreshCw)
                         .disabled(blocked)
                         .on_click(cx.listener(|this, _, w, cx| this.refresh(w, cx))),
@@ -691,7 +732,7 @@ impl TableView {
             .when(self.data.as_ref().is_some_and(|d| d.primary_key_columns.is_empty()), |v| {
                 v.child(hint(cx, "No primary key. Existing rows are read-only. New rows can still be inserted."))
             })
-            .when(self.dirty() || self.spec.sort_column.is_some(), |v| v.child(self.changes_bar(cx)))
+            .when(self.dirty(), |v| v.child(self.pending_inserts(cx)))
             .child(area)
             .child(self.pagination(cx))
     }
@@ -726,6 +767,9 @@ impl Render for TableView {
                 ))
             })
             .child(self.table_header(cx))
+            .when(self.recovered.is_some() && self.panel.is_none(), |v| {
+                v.child(self.recovery_bar(cx))
+            })
             .when_some(self.busy, |v, text| v.child(hint(cx, text).px_3().py_1()))
             .when(!self.error.is_empty(), |v| {
                 v.child(

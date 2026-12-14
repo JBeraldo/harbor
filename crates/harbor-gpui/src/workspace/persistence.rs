@@ -66,6 +66,7 @@ impl Workspace {
                 .unwrap_or_default(),
             active: self.active.clone(),
             recover: self.recover,
+            recover_rows: self.recover_rows,
             layout: self.layout.clone(),
             ..Default::default()
         };
@@ -80,6 +81,12 @@ impl Workspace {
                     let spec = view.read(cx).spec();
                     if spec.equality_filters.is_empty() {
                         session.tables.push((id.clone(), spec));
+                        if self.recover_rows
+                            && !closing
+                            && let Some(draft) = view.read(cx).row_draft()
+                        {
+                            session.staged.insert(id.clone(), draft);
+                        }
                     }
                 }
             }
@@ -97,6 +104,9 @@ impl Workspace {
             session.tab_order = order;
             session.active = pending.active.clone();
             session.tables = pending.tables.clone();
+            if self.recover_rows && !closing {
+                session.staged.clone_from(&pending.staged);
+            }
         }
         session
     }
@@ -148,22 +158,47 @@ impl Workspace {
     }
 
     pub(super) fn toggle_drafts(&mut self, cx: &mut Context<Self>) {
+        self.toggle_recovery(false, cx);
+    }
+
+    pub(super) fn toggle_rows(&mut self, cx: &mut Context<Self>) {
+        self.toggle_recovery(true, cx);
+    }
+
+    fn toggle_recovery(&mut self, rows: bool, cx: &mut Context<Self>) {
         if self.saves.pending() || self.prompting {
             return;
         }
         self.saves.debounce = None;
         self.saves.pending = Some(Action::ToggleRecovery);
-        self.recover = !self.recover;
+        if rows {
+            self.recover_rows = !self.recover_rows;
+        } else {
+            self.recover = !self.recover;
+        }
         let work = self.write_snapshot(cx);
         cx.spawn(async move |view, cx| {
             let result = work.await;
             let _ = view.update(cx, |this, cx| {
                 this.saves.pending = None;
                 this.status = match result {
+                    Ok(()) if rows && this.recover_rows => {
+                        "Saving staged table values locally for recovery.".into()
+                    }
+                    Ok(()) if rows => {
+                        if let Some(pending) = &mut this.pending {
+                            pending.staged.clear();
+                        }
+                        "Table recovery off. Stored table drafts removed.".into()
+                    }
                     Ok(()) if this.recover => "Saving unsaved SQL locally for recovery.".into(),
                     Ok(()) => "Draft recovery off. Stored drafts removed.".into(),
                     Err(error) => {
-                        this.recover = !this.recover;
+                        if rows {
+                            this.recover_rows = !this.recover_rows;
+                        } else {
+                            this.recover = !this.recover;
+                        }
                         format!("Could not update recovery settings: {error}")
                     }
                 };

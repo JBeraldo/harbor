@@ -221,6 +221,7 @@ impl Grid {
 
     pub fn set_metadata(&mut self, metadata: Option<TableMetadata>, cx: &mut Context<Self>) {
         self.metadata = metadata;
+        self.table.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -241,6 +242,7 @@ impl Grid {
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         if self.disabled != disabled {
             self.disabled = disabled;
+            self.table.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
     }

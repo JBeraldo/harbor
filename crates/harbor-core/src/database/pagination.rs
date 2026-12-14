@@ -158,6 +158,7 @@ pub fn read_table_page(
             cursor_order,
         }),
         &mut None,
+        None,
     )?;
     let next_cursor = boundary.map(|values| PageCursor {
         order: cursor_order

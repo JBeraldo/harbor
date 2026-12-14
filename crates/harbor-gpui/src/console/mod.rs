@@ -1,7 +1,7 @@
 mod inspector;
 mod library;
 mod output;
-mod sql;
+pub(crate) mod sql;
 mod view;
 
 use crate::{
@@ -111,6 +111,7 @@ impl Console {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.on_release(|this, _| this.stop_running()).detach();
         let completions = Rc::new(sql::Completions::default());
         let welcome = sql.is_empty() && connection.is_none();
         let editor = cx.new(|cx| {
@@ -216,6 +217,12 @@ impl Console {
         cx.notify();
     }
 
+    fn stop_running(&mut self) {
+        if let (Some(connection), Some(id)) = (&self.connection, self.running.take()) {
+            let _ = connection.session.cancel_query(&id);
+        }
+    }
+
     pub fn set_connection(
         &mut self,
         connection: Option<Connection>,
@@ -224,6 +231,8 @@ impl Console {
     ) {
         let same_session = matches!((&self.connection,&connection),(Some(a),Some(b)) if Arc::ptr_eq(&a.session,&b.session));
         if !same_session {
+            self.stop_running();
+            self.cancelling = false;
             self.results = None;
             self.execution = None;
             self.inspector = None;
@@ -328,7 +337,19 @@ impl Console {
         } else {
             sql.to_owned()
         };
-        if !sql::confirm(&sql) {
+        let production = self
+            .connection
+            .as_ref()
+            .is_some_and(|c| c.session.production());
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(|c| c.session.read_only())
+            && !harbor_core::sql::read_only_query(&sql)
+        {
+            return self.warn("Read-only connection. Run one read query at a time.", cx);
+        }
+        if !sql::confirm(&sql) && (!production || harbor_core::sql::read_only_query(&sql)) {
             return self.run(sql, window, cx);
         }
         self.confirming = true;
@@ -336,7 +357,11 @@ impl Console {
         cx.notify();
         let answer = window.prompt(
             PromptLevel::Warning,
-            "Run potentially destructive SQL?",
+            if production {
+                "Run SQL on production?"
+            } else {
+                "Run potentially destructive SQL?"
+            },
             Some(&sql),
             &["Cancel", "Run SQL"],
             cx,

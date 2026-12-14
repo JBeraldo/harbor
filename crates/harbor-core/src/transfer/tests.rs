@@ -117,10 +117,14 @@ fn task_slots_isolate_cancellation_and_release_on_completion() {
     let tasks = Arc::new(Tasks::default());
     let job = tasks.begin("first".into(), Opts::default()).unwrap();
     assert!(tasks.begin("second".into(), Opts::default()).is_err());
-    tasks.cancel_with("unknown", |_, _| panic!("unknown task was cancelled"));
-    assert!(!job.cancel.load(Ordering::Relaxed));
-    tasks.cancel_with("first", |_, _| panic!("task has no connection"));
-    assert!(job.cancel.load(Ordering::Relaxed));
+    tasks.cancel("unknown");
+    assert!(!job.cancellation().load(Ordering::Relaxed));
+    tasks.cancel("first");
+    assert!(job.cancellation().load(Ordering::Relaxed));
+    assert!(matches!(
+        job.attach(42),
+        Err(crate::error::DatabaseError::Cancelled)
+    ));
     drop(job);
     assert!(tasks.begin("next".into(), Opts::default()).is_ok());
 }

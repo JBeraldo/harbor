@@ -651,3 +651,24 @@ fn truncates_long_cells_without_splitting_utf8() {
     assert_eq!(display.chars().count(), MAX_CELL_CHARS);
     assert!(display.ends_with("..."));
 }
+
+#[test]
+fn preview_budget_spans_results_without_losing_exports_or_later_errors() {
+    use crate::test_support::{Server, error, query, select};
+    let server = Server::start(|stream| {
+        assert_eq!(query(stream), "batch");
+        let seq = select(stream, 1, &"a".repeat(200), true);
+        let seq = select(stream, seq, &"b".repeat(200), true);
+        error(stream, seq);
+    });
+    let mut conn = server.connect();
+    let batch = results::run_with_budget(&mut conn, "batch", 600);
+    assert_eq!(batch.results[0].rows.len(), 1);
+    assert!(batch.results[1].rows.is_empty());
+    assert!(batch.results[1].truncated);
+    assert!(matches!(batch.error, Some(DatabaseError::MySql(_))));
+    let data = std::fs::read_to_string(batch.exports[1].as_ref().unwrap().path()).unwrap();
+    assert_eq!(data, format!("value\n{}\n", "b".repeat(200)));
+    drop(conn);
+    server.finish();
+}

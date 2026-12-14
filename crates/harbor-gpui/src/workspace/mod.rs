@@ -1,6 +1,9 @@
+mod database;
 mod events;
 mod files;
 mod persistence;
+mod policy;
+use harbor_core::session::{Decision, TransactionCommand};
 mod session;
 mod view;
 
@@ -207,46 +210,8 @@ fn with_active_workspace(
     });
 }
 
-enum Tab {
-    Sql {
-        doc: Document,
-        view: Entity<Console>,
-    },
-    Table {
-        id: String,
-        view: Entity<TableView>,
-    },
-}
-
-impl Tab {
-    fn id(&self) -> &str {
-        match self {
-            Self::Sql { doc, .. } => &doc.id,
-            Self::Table { id, .. } => id,
-        }
-    }
-    fn dirty(&self, cx: &App) -> bool {
-        match self {
-            Self::Sql { doc, view } => view.read(cx).editor.read(cx).value().as_ref() != doc.saved,
-            Self::Table { view, .. } => view.read(cx).dirty() || view.read(cx).editing(),
-        }
-    }
-    fn busy(&self, cx: &App) -> bool {
-        match self {
-            Self::Sql { view, .. } => view.read(cx).busy(),
-            Self::Table { view, .. } => view.read(cx).busy(),
-        }
-    }
-    fn label(&self, cx: &App) -> String {
-        match self {
-            Self::Sql { doc, .. } => doc.name.clone(),
-            Self::Table { view, .. } => {
-                let t = view.read(cx).spec();
-                format!("{} · {}", t.table, t.database)
-            }
-        }
-    }
-}
+mod tabs;
+use tabs::{CloseTabs, Tab};
 
 pub struct Workspace {
     explorer: Entity<Explorer>,
@@ -259,8 +224,10 @@ pub struct Workspace {
     beside: Option<String>,
     layout: Layout,
     recover: bool,
+    recover_rows: bool,
     session_path: Option<PathBuf>,
     pending: Option<Session>,
+    database_busy: bool,
     file_busy: bool,
     prompting: bool,
     renaming: Option<Entity<InputState>>,
@@ -312,9 +279,11 @@ impl Workspace {
                 .as_ref()
                 .map(|s| s.layout.clone())
                 .unwrap_or_default(),
+            recover_rows: restored.as_ref().is_some_and(|s| s.recover_rows),
             recover: restored.as_ref().is_some_and(|s| s.recover),
             session_path: path,
             pending: None,
+            database_busy: false,
             file_busy: false,
             prompting: false,
             renaming: None,
@@ -376,7 +345,10 @@ impl Workspace {
             .any(|t| matches!(t, Tab::Table { .. }) && t.dirty(cx))
     }
     fn busy(&self, cx: &App) -> bool {
-        self.file_busy || self.explorer.read(cx).busy() || self.tabs.iter().any(|t| t.busy(cx))
+        self.database_busy
+            || self.file_busy
+            || self.explorer.read(cx).busy()
+            || self.tabs.iter().any(|t| t.busy(cx))
     }
     fn may_switch(&mut self, cx: &mut Context<Self>) -> bool {
         if self.editing(cx) {
@@ -385,239 +357,6 @@ impl Workspace {
             return false;
         }
         !self.prompting
-    }
-    fn may_connect(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.busy(cx) {
-            self.status = "Wait for the current operation to finish.".into();
-        } else if self.table_dirty(cx) {
-            self.status = "Apply or discard table edits before switching connections.".into();
-        } else {
-            return true;
-        }
-        cx.notify();
-        false
-    }
-
-    fn new_console(
-        &mut self,
-        sql: String,
-        name: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.may_switch(cx) {
-            return;
-        }
-        let name = name.unwrap_or_else(|| {
-            let mut n = 0;
-            loop {
-                let name = if n == 0 {
-                    "console.sql".into()
-                } else {
-                    format!("console_{n}.sql")
-                };
-                if !self
-                    .tabs
-                    .iter()
-                    .any(|t| matches!(t,Tab::Sql{doc,..} if doc.name==name))
-                {
-                    break name;
-                }
-                n += 1;
-            }
-        });
-        let focus_editor = !self.tabs.is_empty();
-        self.add_document(
-            Document {
-                id: Uuid::new_v4().to_string(),
-                name,
-                ..Default::default()
-            },
-            sql,
-            window,
-            cx,
-        );
-        if let Some(Tab::Sql { view, .. }) = self.active_tab() {
-            view.update(cx, |console, cx| {
-                console.activate(self.layout.height, cx);
-                if focus_editor {
-                    console.start_writing(window, cx);
-                }
-            });
-        }
-        self.schedule_save(cx);
-    }
-
-    fn add_document(
-        &mut self,
-        doc: Document,
-        sql: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let view = cx.new(|cx| Console::new(sql, self.connection.clone(), window, cx));
-        view.update(cx, |v, cx| {
-            v.set_database_known(self.known, cx);
-            v.set_layout(self.layout.output, self.layout.height, cx);
-            v.set_dock_right(self.layout.right, cx);
-        });
-        Self::listen(&view, window, cx);
-        cx.subscribe(
-            &view.read(cx).editor.clone(),
-            |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    if this.recover || this.saves.closing() {
-                        this.schedule_save(cx);
-                    }
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
-        let i = self
-            .tabs
-            .iter()
-            .position(|t| t.id() == self.active)
-            .map_or(self.tabs.len(), |i| i + 1);
-        self.active = doc.id.clone();
-        self.beside = None;
-        self.renaming = None;
-        self.tabs.insert(i, Tab::Sql { doc, view });
-        cx.notify();
-    }
-
-    fn open_table(
-        &mut self,
-        spec: TableSpec,
-        id: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.may_switch(cx) {
-            return;
-        }
-        let Some(conn) = self.connection.clone() else {
-            return;
-        };
-        if spec.equality_filters.is_empty() {
-            for tab in &self.tabs {
-                if let Tab::Table { id, view } = tab {
-                    let current = view.read(cx).spec();
-                    if current.table == spec.table
-                        && current.database == spec.database
-                        && current.equality_filters.is_empty()
-                    {
-                        if spec.ddl {
-                            view.update(cx, |v, cx| v.show_ddl(window, cx));
-                        }
-                        self.active = id.clone();
-                        self.beside = None;
-                        self.renaming = None;
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
-        }
-        let view = cx.new(|cx| TableView::new(spec, conn, window, cx));
-        view.update(cx, |v, cx| v.set_dock_right(self.layout.right, cx));
-        Self::listen(&view, window, cx);
-        let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let i = self
-            .tabs
-            .iter()
-            .position(|t| t.id() == self.active)
-            .map_or(self.tabs.len(), |i| i + 1);
-        self.active = id.clone();
-        self.renaming = None;
-        self.beside = None;
-        self.tabs.insert(i, Tab::Table { id, view });
-        self.schedule_save(cx);
-        cx.notify();
-    }
-
-    fn request_close(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompting || self.saves.pending() {
-            return;
-        }
-        let targets = || {
-            self.tabs
-                .iter()
-                .filter(|t| id.as_ref().is_none_or(|id| t.id() == id))
-        };
-        if self.file_busy
-            || targets().any(|t| t.busy(cx))
-            || (id.is_none() && self.explorer.read(cx).busy())
-        {
-            self.status = "Wait for the current operation to finish before closing.".into();
-            cx.notify();
-            return;
-        }
-        if !targets().any(|t| t.dirty(cx)) {
-            self.finish_close(id, window, cx);
-            return;
-        }
-        let message = match id
-            .as_ref()
-            .and_then(|id| self.tabs.iter().find(|t| t.id() == id))
-        {
-            Some(Tab::Table { .. }) => "Discard staged table changes?",
-            Some(Tab::Sql { .. }) => "Close this SQL console and discard unsaved changes?",
-            None => "Close Harbor and discard unsaved SQL and unapplied edits?",
-        };
-        self.prompting = true;
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            message,
-            None,
-            &["Cancel", "Discard and close"],
-            cx,
-        );
-        cx.spawn_in(window, async move |view, cx| {
-            let discard = matches!(answer.await, Ok(1));
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.prompting = false;
-                if discard {
-                    this.finish_close(id, window, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn finish_close(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = id {
-            let Some(i) = self.tabs.iter().position(|t| t.id() == id) else {
-                return;
-            };
-            if self.tabs[i].busy(cx) || self.file_busy {
-                return;
-            }
-            self.tabs.remove(i);
-            if self.active == id {
-                self.active = self
-                    .beside
-                    .take()
-                    .or_else(|| {
-                        self.tabs
-                            .get(i.min(self.tabs.len().saturating_sub(1)))
-                            .map(|t| t.id().into())
-                    })
-                    .unwrap_or_default();
-                self.renaming = None;
-                if let Some(Tab::Sql { view, .. }) = self.active_tab() {
-                    view.update(cx, |console, cx| console.activate(self.layout.height, cx));
-                }
-            }
-            if self.beside.as_ref() == Some(&id) {
-                self.beside = None;
-            }
-            self.schedule_save(cx);
-            self.handle(Event::Changed, window, cx);
-        } else if !self.busy(cx) {
-            self.save_and_close(window, cx);
-        }
     }
 }
 

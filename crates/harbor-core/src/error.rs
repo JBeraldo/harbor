@@ -1,9 +1,21 @@
 #[derive(Debug, thiserror::Error)]
 pub enum DatabaseError {
+    #[error("Could not connect to the database: {0}")]
+    Connection(#[source] mysql::Error),
+    #[error("File operation failed: {0}")]
+    File(#[from] std::io::Error),
+    #[error("{tool}: {detail}")]
+    ExternalTool { tool: &'static str, detail: String },
+    #[error("{0}")]
+    Transaction(&'static str),
     #[error(transparent)]
     MySql(#[from] mysql::Error),
     #[error("Database connection lock is unavailable")]
     Unavailable,
+    #[error(
+        "Connection lost. Reconnect explicitly and verify any pending changes before retrying."
+    )]
+    Disconnected,
     #[error("Another console query is running")]
     Busy,
     #[error("Query cancelled. Earlier statements in a batch may already have completed.")]

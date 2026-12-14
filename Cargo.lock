@@ -3369,10 +3369,12 @@ dependencies = [
 name = "harbor-core"
 version = "0.3.0"
 dependencies = [
+ "criterion",
  "csv",
  "fs2",
  "keyring",
  "mysql",
+ "proptest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3391,6 +3393,7 @@ dependencies = [
  "harbor-core",
  "lsp-types",
  "mysql",
+ "regex",
  "rfd",
  "serde",
  "serde_json",

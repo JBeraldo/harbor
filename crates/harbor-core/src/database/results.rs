@@ -72,7 +72,35 @@ pub struct QueryBatch {
     pub exports: Vec<Option<tempfile::NamedTempFile>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub enum PreviewBudget {
+    Small,
+    #[default]
+    Standard,
+    Large,
+}
+
+impl PreviewBudget {
+    pub(crate) fn bytes(self) -> usize {
+        let mib = match self {
+            Self::Small => 8,
+            Self::Standard => 32,
+            Self::Large => 64,
+        };
+        mib * 1024 * 1024
+    }
+}
+
+#[cfg(test)]
 pub fn run_query_batch(connection: &mut Conn, sql: &str) -> QueryBatch {
+    run_with_budget(connection, sql, PreviewBudget::default().bytes())
+}
+
+pub(crate) fn run_with_budget(
+    connection: &mut Conn,
+    sql: &str,
+    mut remaining: usize,
+) -> QueryBatch {
     let mut batch = QueryBatch {
         results: Vec::new(),
         error: None,
@@ -87,8 +115,17 @@ pub fn run_query_batch(connection: &mut Conn, sql: &str) -> QueryBatch {
         }
     };
     let mut remaining_export_bytes = MAX_QUERY_EXPORT_BYTES;
-    while let Some(result_set) = query_result.iter() {
-        let mut writer = if batch.results.len() < 20 && !result_set.columns().as_ref().is_empty() {
+    while let Some(mut result_set) = query_result.iter() {
+        if batch.results.len() == 20 {
+            // Drain the protocol, including any server error, without formatting omitted rows.
+            if let Some(error) = result_set.find_map(Result::err) {
+                batch.error = Some(error.into());
+                break;
+            }
+            batch.omitted_results += 1;
+            continue;
+        }
+        let mut writer = if !result_set.columns().as_ref().is_empty() {
             tempfile::NamedTempFile::new().ok().map(|file| {
                 csv::Writer::from_writer(LimitedExport {
                     file,
@@ -99,8 +136,8 @@ pub fn run_query_batch(connection: &mut Conn, sql: &str) -> QueryBatch {
         } else {
             None
         };
-        match collect_result_set(result_set, None, &mut writer) {
-            Ok((result, _)) if batch.results.len() < 20 => {
+        match collect_result_set(result_set, None, &mut writer, Some(&mut remaining)) {
+            Ok((result, _)) => {
                 let export = writer.and_then(|writer| writer.into_inner().ok());
                 if let Some(export) = &export {
                     remaining_export_bytes = remaining_export_bytes.saturating_sub(export.written);
@@ -108,7 +145,7 @@ pub fn run_query_batch(connection: &mut Conn, sql: &str) -> QueryBatch {
                 batch.exports.push(export.map(|export| export.file));
                 batch.results.push(result);
             }
-            Ok(_) => batch.omitted_results += 1,
+
             Err(error) => {
                 batch.error = Some(error);
                 break;
@@ -131,10 +168,41 @@ pub fn run_query(connection: &mut Conn, sql: &str) -> Result<QueryResults, Strin
     }
 }
 
+// Write one field at a time. A single oversized BLOB must not be expanded
+// into a hex string that cannot possibly fit in the remaining disk budget.
+fn spool_row(writer: &mut csv::Writer<LimitedExport>, row: &mysql::Row, binary: &[bool]) -> bool {
+    for (i, &is_binary) in binary.iter().enumerate() {
+        let Some(value) = row.as_ref(i) else {
+            return false;
+        };
+        if let Value::Bytes(bytes) = value {
+            let minimum = if is_binary {
+                bytes.len().saturating_mul(2).saturating_add(2)
+            } else {
+                bytes.len()
+            };
+            let out = writer.get_ref();
+            if minimum as u64 > out.limit.saturating_sub(out.written) {
+                return false;
+            }
+        }
+        let Ok(field) =
+            crate::transfer::csv_value(value, is_binary, row.columns_ref()[i].column_type())
+        else {
+            return false;
+        };
+        if writer.write_field(field).is_err() {
+            return false;
+        }
+    }
+    writer.write_record(std::iter::empty::<&str>()).is_ok()
+}
+
 pub(super) fn collect_result_set<T: Protocol>(
     mut query_result: ResultSet<'_, '_, '_, '_, T>,
     page: Option<PageRows<'_>>,
     export: &mut Option<csv::Writer<LimitedExport>>,
+    mut budget: Option<&mut usize>,
 ) -> Result<(QueryResults, Option<Vec<SqlValue>>), DatabaseError> {
     let (columns, binary_columns, mut json_columns, mut primary_key_indices) = {
         let metadata = query_result.columns();
@@ -231,6 +299,7 @@ pub(super) fn collect_result_set<T: Protocol>(
             cursor_indices = indices;
         }
     }
+    let editable = page.is_some();
     let limit = page.map_or(MAX_RESULT_ROWS, |page| page.limit);
     if export
         .as_mut()
@@ -254,30 +323,12 @@ pub(super) fn collect_result_set<T: Protocol>(
     let mut boundary = None;
     for row in query_result.by_ref() {
         let row = row?;
-        if let Some(writer) = export.as_mut() {
-            let values = binary_columns
-                .iter()
-                .enumerate()
-                .map(|(index, binary)| {
-                    crate::transfer::csv_value(
-                        row.as_ref(index).ok_or("Missing cell")?,
-                        *binary,
-                        row.columns_ref()[index].column_type(),
-                    )
-                })
-                .collect::<Result<Vec<_>, String>>();
-            if values
-                .and_then(|values| {
-                    writer
-                        .write_record(values)
-                        .map_err(|error| error.to_string())
-                })
-                .is_err()
-            {
-                *export = None;
-            }
+        if let Some(writer) = export.as_mut()
+            && !spool_row(writer, &row, &binary_columns)
+        {
+            *export = None;
         }
-        if rows.len() == limit {
+        if truncated || rows.len() == limit || budget.as_deref().is_some_and(|b| *b < 192) {
             truncated = true;
             continue;
         }
@@ -294,7 +345,7 @@ pub(super) fn collect_result_set<T: Protocol>(
                 .collect::<Option<Vec<_>>>();
         }
 
-        let values = (0..columns.len())
+        let values: Vec<String> = (0..columns.len())
             .map(|index| {
                 row.as_ref(index)
                     .map(|value| {
@@ -303,6 +354,20 @@ pub(super) fn collect_result_set<T: Protocol>(
                     .unwrap_or_else(|| "<missing>".to_owned())
             })
             .collect();
+        // Budget retained preview data, independent of the full CSV spool. Include
+        // row vectors and per-cell string headers and flags, not just text lengths.
+        if let Some(left) = budget.as_deref_mut() {
+            let cost = 192
+                + values
+                    .iter()
+                    .map(|v| size_of::<String>() + v.capacity() + 2)
+                    .sum::<usize>();
+            let Some(next) = left.checked_sub(cost) else {
+                truncated = true;
+                continue;
+            };
+            *left = next;
+        }
         let null_values = (0..columns.len())
             .map(|index| matches!(row.as_ref(index), Some(Value::NULL)))
             .collect();
@@ -313,24 +378,27 @@ pub(super) fn collect_result_set<T: Protocol>(
                 })
             })
             .collect();
-        let keys = primary_key_indices
-            .iter()
-            .filter_map(|index| row.as_ref(*index).map(SqlValue::from_mysql))
-            .collect();
-        foreign_key_values.push(
-            reference_indices
+        // Read-only console grids never issue optimistic updates or follow foreign keys.
+        if editable {
+            let keys = primary_key_indices
                 .iter()
-                .filter_map(|&index| {
-                    row.as_ref(index)
-                        .map(|v| (columns[index].clone(), SqlValue::from_mysql(v)))
-                })
-                .collect(),
-        );
-        row_versions.push(hash_row(&row));
+                .filter_map(|index| row.as_ref(*index).map(SqlValue::from_mysql))
+                .collect();
+            foreign_key_values.push(
+                reference_indices
+                    .iter()
+                    .filter_map(|&index| {
+                        row.as_ref(index)
+                            .map(|v| (columns[index].clone(), SqlValue::from_mysql(v)))
+                    })
+                    .collect(),
+            );
+            row_versions.push(hash_row(&row));
+            row_keys.push(keys);
+        }
         rows.push(values);
         null_cells.push(null_values);
         truncated_cells.push(truncated_values);
-        row_keys.push(keys);
     }
 
     Ok((

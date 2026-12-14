@@ -110,6 +110,8 @@ impl Workspace {
                 .id(SharedString::from(format!("tab-{id}")))
                 .test_support()
                 .h_full()
+                .flex_1()
+                .min_w_0()
                 .gap_1()
                 .px_2()
                 .cursor_pointer()
@@ -152,13 +154,14 @@ impl Workspace {
                         cx.theme().muted_foreground
                     }),
                 )
-                .child(div().max_w(px(190.)).truncate().child(label))
+                .child(div().flex_1().min_w_0().truncate().child(label))
                 .when(tab.dirty(cx), |d| {
                     d.child(div().size(px(6.)).rounded_full().bg(cx.theme().warning))
                 })
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.select(select_id.clone(), false, cx)),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.select(select_id.clone(), false, cx);
+                }))
                 .context_menu(move |menu, _, _| {
                     let close_target = id.clone();
                     let close_owner = owner.clone();
@@ -176,7 +179,7 @@ impl Workspace {
                                 }),
                         );
                     }
-                    menu.item(
+                    menu = menu.item(
                         PopupMenuItem::new(if sql {
                             "Close SQL console"
                         } else {
@@ -188,11 +191,28 @@ impl Workspace {
                                 this.request_close(Some(close_target.clone()), window, cx)
                             });
                         }),
-                    )
+                    );
+                    for (label, direction) in [
+                        ("Close tabs to the left", CloseTabs::Left),
+                        ("Close tabs to the right", CloseTabs::Right),
+                        ("Close other tabs", CloseTabs::Others),
+                        ("Close all tabs", CloseTabs::All),
+                    ] {
+                        let target = id.clone();
+                        let owner = owner.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.request_close_group(&target, direction, window, cx);
+                                });
+                            }));
+                    }
+                    menu
                 });
             strip = strip.child(
                 h_flex()
                     .h(px(34.))
+                    .w(px(200.))
                     .flex_none()
                     .px_1()
                     .rounded_full()
@@ -216,6 +236,7 @@ impl Workspace {
                             .accessibility_label("Close tab")
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.request_close(Some(close_id.clone()), window, cx)
                             })),
                     ),
@@ -248,6 +269,86 @@ impl Workspace {
             })
     }
 
+    fn transaction_bar(&self, conn: &Connection, cx: &Context<Self>) -> impl IntoElement {
+        let state = conn.session.transaction();
+        let policy = conn.session.policy();
+        let label = if conn.session.disconnected() {
+            "Connection lost · Reconnect to continue"
+        } else {
+            state.label()
+        };
+        let busy = self.busy(cx) || self.prompting;
+        let restore_disabled = busy
+            || self.table_dirty(cx)
+            || conn.database.is_none()
+            || !self.known
+            || policy.restore == Decision::Block;
+        let owner = cx.weak_entity();
+        let theme = cx.theme();
+        let (icon, color) = match state.active {
+            Some(true) => (IconName::Clock, theme.warning),
+            None => (IconName::CircleAlert, theme.warning),
+            Some(false) if state.autocommit == Some(true) => (IconName::CircleCheck, theme.success),
+            Some(false) => (IconName::Pause, theme.link),
+        };
+        let action = |id, label, icon, command: TransactionCommand| {
+            icon_button(id, label, icon)
+                .disabled(busy || !command.allowed(policy))
+                .on_click(
+                    cx.listener(move |this, _, w, cx| this.transaction_action(command, w, cx)),
+                )
+        };
+        glass(cx)
+            .id("transaction-bar")
+            .when(state.active != Some(false), |bar| {
+                bar.border_color(color.opacity(0.45))
+                    .bg(color.opacity(0.12))
+            })
+            .child(
+                Button::new("session-actions")
+                    .ghost()
+                    .rounded_full()
+                    .accessibility_label(format!("{label} · Session actions"))
+                    .tooltip(format!("{label} · Session actions and restore"))
+                    .child(Icon::new(icon).with_size(px(17.)).text_color(color))
+                    .child(Icon::new(IconName::ChevronDown).xsmall())
+                    .dropdown_menu(move |menu, _, _| {
+                        let owner = owner.clone();
+                        menu.item(
+                            PopupMenuItem::new("Restore SQL dump…")
+                                .disabled(restore_disabled)
+                                .on_click(move |_, w, cx| {
+                                    let _ = owner.update(cx, |this, cx| {
+                                        this.database_file(database::Operation::Restore, w, cx)
+                                    });
+                                }),
+                        )
+                    }),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
+            .child(action(
+                "begin-transaction",
+                "Begin transaction across all consoles",
+                IconName::Play,
+                TransactionCommand::Begin,
+            ))
+            .child(action(
+                "rollback-transaction",
+                "Roll back changes across all consoles",
+                IconName::Undo,
+                TransactionCommand::Rollback,
+            ))
+            .child(
+                action(
+                    "commit-transaction",
+                    "Commit changes across all consoles",
+                    IconName::Check,
+                    TransactionCommand::Commit,
+                )
+                .when(state.active == Some(true), |button| button.primary()),
+            )
+    }
+
     fn toolbar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let sql = matches!(self.active_tab(), Some(Tab::Sql { .. }));
         let output = matches!(self.active_tab(), Some(Tab::Sql { view, .. }) if view.read(cx).output_visible());
@@ -267,6 +368,8 @@ impl Workspace {
                 let explorer_visible = workspace.layout.explorer;
                 let has_session = workspace.session_path.is_some();
                 let recover = workspace.recover;
+                let recover_rows = workspace.recover_rows;
+                let rows = owner.clone();
                 let rename = owner.clone();
                 let drafts = owner.clone();
                 let save_as = owner.clone();
@@ -283,7 +386,8 @@ impl Workspace {
                             let _ = manage.update(cx, |this, cx| this.handle(Event::Manage, w, cx));
                         },
                     ));
-                    for (label, target) in [("Query History", Panel::History)] {
+                    {
+                        let (label, target) = ("Query History", Panel::History);
                         let library = owner.clone();
                         menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
                             let _ = library.update(cx, |this, cx| this.open_library(target, w, cx));
@@ -312,6 +416,32 @@ impl Workspace {
                                 }),
                         );
                     }
+                }
+                if has_session {
+                    menu = menu.item(PopupMenuItem::new("Recover Staged Table Values Locally")
+                        .checked(recover_rows)
+                        .on_click(move |_, w, cx| {
+                            if recover_rows {
+                                let _ = rows.update(cx, |this,cx| this.toggle_rows(cx));
+                            } else {
+                                let answer = w.prompt(
+                                    gpui::PromptLevel::Warning,
+                                    "Save staged table values on this device?",
+                                    Some(concat!(
+                                        "Row keys and changes from regular table tabs will be stored ",
+                                        "unencrypted in the workspace file. Anyone with access to that file can read them."
+                                    )),
+                                    &["Cancel", "Enable recovery"],
+                                    cx,
+                                );
+                                let rows = rows.clone();
+                                cx.spawn(async move |cx| {
+                                    if matches!(answer.await,Ok(1)) {
+                                        let _ = rows.update(cx, |this,cx| {if !this.recover_rows {this.toggle_rows(cx)}});
+                                    }
+                                }).detach();
+                            }
+                        }));
                 }
                 menu
             },
@@ -441,27 +571,34 @@ impl Workspace {
                 )
             })
             .when(self.renaming.is_none(), |bar| bar.child(self.tab_strip(cx)))
-            .when(
-                self.status != "Ready"
-                    && self.status != "Disconnected"
-                    && !self.status.starts_with("Connected to "),
-                |bar| {
-                    let status = self.status.clone();
-                    bar.child(
-                        div()
-                            .id("workspace-status")
-                            .max_w(px(220.))
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.status.clone())
-                            .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(status.clone())
-                                    .build(window, cx)
-                            }),
-                    )
-                },
-            )
+            .when_some(self.connection.as_ref(), |bar, conn| {
+                let profile_icon = |id, label, icon, color| {
+                    Button::new(id)
+                        .ghost()
+                        .rounded_full()
+                        .accessibility_label(label)
+                        .tooltip(label)
+                        .child(Icon::new(icon).with_size(px(17.)).text_color(color))
+                        .on_click(cx.listener(|this, _, w, cx| this.handle(Event::Manage, w, cx)))
+                };
+                bar.when(conn.session.production(), |bar| {
+                    bar.child(profile_icon(
+                        "production",
+                        "Production connection",
+                        IconName::TriangleAlert,
+                        cx.theme().danger,
+                    ))
+                })
+                .when(conn.session.read_only(), |bar| {
+                    bar.child(profile_icon(
+                        "read-only",
+                        "Read-only connection",
+                        IconName::Eye,
+                        cx.theme().link,
+                    ))
+                })
+                .when(sql, |bar| bar.child(self.transaction_bar(conn, cx)))
+            })
             .child(
                 glass(cx)
                     .when(!self.layout.explorer, |group| {
@@ -765,6 +902,28 @@ impl Render for Workspace {
             )
             .child(self.toolbar(window, cx))
             .child(row)
-            .child(div().h(px(22.)).flex_none())
+            .child(
+                h_flex()
+                    .id("workspace-footer")
+                    .h(px(22.))
+                    .flex_none()
+                    .px_4()
+                    .min_w_0()
+                    .child({
+                        let status = self.status.clone();
+                        div()
+                            .id("workspace-status")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(status.clone())
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(status.clone())
+                                    .build(window, cx)
+                            })
+                    }),
+            )
     }
 }

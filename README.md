@@ -6,20 +6,23 @@
 Harbor is a native desktop client for **MySQL and MariaDB**, written in Rust
 with GPUI. Explore a schema, run SQL, and edit rows in one workspace.
 
-When you edit a table in the grid, Harbor stages your inserts, updates, and
-deletes. Open **Review changes** to check the pending edits before applying
-them, or choose **Discard** to start over. SQL you run in the console goes
-directly to the server.
+In the table toolbar, click **✓** to apply all pending changes to that table
+or **×** to discard them. The trash icon marks rows for deletion until you
+apply. Press **Enter** to stage an inline edit or new row, or **Esc** to
+cancel just the active edit. To inspect the SQL first, choose **⋯ → Review
+changes** after staging. SQL you run in the console goes directly to the server.
 
 ## What you can do
 
 | Workspace | Features |
 | --- | --- |
 | Database explorer | Browse tables and inspect columns, indexes, and foreign keys. |
-| SQL console | Write SQL offline, complete table names, format a selection, and inspect execution plans with **Explain**. |
+| SQL console | Write SQL offline, complete table names and alias-qualified columns, format a selection, and inspect execution plans with **Explain**. |
 | SQL files and history | Save and open SQL files, and revisit query history. |
 | Data grid | Filter, sort, and page through rows. Inspect JSON values and stage edits. |
-| CSV transfer | Import rows into a table or export table data and query results. |
+| Transfer | Import CSV. Export filtered tables or run a SELECT directly to CSV, JSON or SQL. |
+| Session controls | Check transaction status, begin, commit, roll back or restore a database. |
+| Connection safeguards | Mark a profile as production, read-only or both. |
 
 Use **Save SQL** or the Save shortcut to save the active console to a file;
 **Open SQL file** opens it again. Query history remains available separately.
@@ -28,6 +31,57 @@ Queries saved with older versions remain in `saved-queries.json` in Harbor’s
 configuration directory (`~/.config/com.example.harbor` on Linux). They are
 not converted automatically; copy each entry’s `query` text into an SQL file
 if you want to keep using it in Harbor.
+
+## Session controls
+
+With a SQL console active, hover the transaction icons in the top toolbar
+to see the session state and actions. Use the play icon to begin, the undo
+arrow to roll back and the checkmark to commit. An amber clock means a
+transaction is open. An amber alert means Harbor cannot verify its state.
+All consoles in a workspace share one transaction.
+Refresh open grids after a commit or rollback. Grid **Apply** and CSV
+imports commit independently. A console rollback cannot undo them.
+Harbor blocks connection changes while it detects an active transaction.
+On MySQL, missing Performance Schema privileges or disabled transaction
+instrumentation may leave the state unknown. Harbor then disables Begin
+to avoid implicitly committing earlier work. Harbor asks for confirmation
+before disconnecting or switching connections when the state is unknown.
+You can still use SQL directly.
+
+In Connection Manager, **Production** labels the workspace and asks for
+confirmation before console statements outside the read-query allowlist.
+**Read-only** also requests read-only transactions from the server and
+blocks grid writes, CSV imports, restore, explorer mutations and unapproved
+SQL. Both settings disallow startup SQL and take effect on connection.
+Use a database account with restricted grants for enforcement. Client
+checks cannot establish what a stored function does.
+
+## Export and backup
+
+**Export CSV** on a console result saves the cached result, including rows
+beyond the 500-row preview, when available. The temporary cache is limited
+to 64 MiB per batch. For larger data, choose **Console actions → Run SELECT
+to…** to execute the selection or document once and stream it directly to
+disk. This runs a new query and can see newer data. The query timeout still
+applies. The table actions menu exports all matching rows with full values.
+
+JSON exports preserve SQL NULL as null and other values as strings, including
+exact decimals and hexadecimal binary data. Use unique column aliases.
+SQL exports generate INSERT statements for the original table or, for
+console queries, a table named `query_result`. They do not create the table.
+
+Right-click a database in the explorer and choose **Back up database…**.
+This leaves the active SQL database unchanged. To restore, open a SQL console,
+select the target database and choose **Restore SQL dump…** from the
+transaction indicator.
+Install matching vendor tools on Harbor’s PATH, either `mysqldump` and
+`mysql` or `mariadb-dump` and `mariadb`. Backups include routines, triggers
+and events, and use a separate connection with a single-transaction snapshot.
+Avoid concurrent DDL and writes to nontransactional tables during backup.
+Restore only trusted SQL into a verified target. A dump can select other
+databases or leave partial changes if it fails. Refresh the explorer and
+tables afterward. To exercise the vendor round trip in integration tests,
+set `HARBOR_TEST_DUMP=1` with both tool pairs installed.
 
 ## Run from source
 
@@ -57,6 +111,29 @@ is `target/release/harbor-gpui`; release builds strip symbols. The `fast`
 profile uses the same optimizations without stripping symbols. Build it with
 `cargo build --profile fast --locked`; its executable is
 `target/fast/harbor-gpui`.
+
+To create a macOS application bundle and DMG, run `./scripts/package-macos.sh`.
+The bundle and versioned disk image are written to `target/`. The build is
+unsigned and is not notarized.
+
+On Linux, install [linuxdeploy](https://github.com/linuxdeploy/linuxdeploy) and
+run `./scripts/package-linux.sh` to create a versioned AppImage in `target/`.
+Set `LINUXDEPLOY` to its executable path if it is not on your `PATH`. The
+AppImage is built for the current architecture and requires a Wayland session.
+Build on an older supported Linux distribution for broader compatibility.
+
+The **Build desktop packages** GitHub Actions workflow can also be run manually
+to download macOS ARM64 and Linux x86-64 packages as workflow artifacts.
+
+On Linux, install the desktop entry and its scalable icon for the current user:
+
+```sh
+install -Dm644 packaging/icons/harbor.svg ~/.local/share/icons/hicolor/scalable/apps/com.example.harbor.svg
+install -Dm644 packaging/com.example.harbor.desktop ~/.local/share/applications/com.example.harbor.desktop
+install -Dm755 target/release/harbor-gpui ~/.local/bin/harbor-gpui
+```
+
+Make sure `~/.local/bin` is on your desktop session's `PATH`.
 
 ## Try your first query
 
@@ -92,7 +169,8 @@ use isolated connections. Cancellation uses a separate control connection.
 additional connection per session. Profiles with startup SQL use the
 interactive connection for these reads, as do servers that refuse another
 connection. Consoles share a completion snapshot for up to 30 seconds.
-Running a SQL batch invalidates it for the next request.
+Successful single SELECT, SHOW, DESCRIBE and DESC queries can reuse it.
+Batches, errors and unrecognized statements invalidate it for the next request.
 
 Run the workspace tests without a database server.
 

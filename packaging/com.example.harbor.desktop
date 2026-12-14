@@ -2,7 +2,7 @@
 Type=Application
 Name=Harbor
 Comment=MySQL and MariaDB workspace for exploring tables and writing SQL
-Icon=applications-development
+Icon=com.example.harbor
 Exec=harbor-gpui
 Terminal=false
 Categories=Development;Database;

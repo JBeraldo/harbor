@@ -100,6 +100,63 @@ async fn click_actions(
 
 #[gpui_kit::test]
 #[ignore = "requires a disposable MYSQL_TEST_URL"]
+async fn toolbar_discards_or_applies_an_active_cell(cx: &mut TestAppContext) {
+    let (handle, view, options, table) = open_table(cx, false).await;
+    let mut db = mysql::Conn::new(options).unwrap();
+    for (action, expected) in [("discard", "before"), ("apply-changes", "edited")] {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("apply-changes").is_none());
+            assert!(w.try_find("discard").is_none());
+            w.double_click(("table-cell", 1usize), cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(view.read(cx).editing());
+            w.input("edited", cx);
+        })
+        .unwrap();
+        click_actions(cx, handle, &view, &[action]).await;
+        cx.update(|cx| {
+            let table = view.read(cx);
+            assert!(!table.dirty() && table.panel.is_none());
+            assert_eq!(table.data.as_ref().unwrap().rows[0][1], expected);
+        });
+        let value: Option<String> = db
+            .query_first(format!("SELECT body FROM `{table}`"))
+            .unwrap();
+        assert_eq!(value.as_deref(), Some(expected));
+    }
+    db.query_drop(format!("DROP TABLE `{table}`")).unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "requires a disposable MYSQL_TEST_URL"]
+async fn trash_only_marks_rows_until_apply(cx: &mut TestAppContext) {
+    let (handle, view, options, table) = open_table(cx, false).await;
+    let mut db = mysql::Conn::new(options).unwrap();
+    let count = format!("SELECT COUNT(*) FROM `{table}`");
+    for (action, remaining) in [("discard", 1), ("apply-changes", 0)] {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("table-cell", 1usize), cx);
+        })
+        .unwrap();
+        click_actions(cx, handle, &view, &["delete-rows"]).await;
+        cx.update(|cx| {
+            let table = view.read(cx);
+            assert!(table.dirty() && table.panel.is_none());
+        });
+        assert_eq!(db.query_first::<u64, _>(&count).unwrap(), Some(1));
+        click_actions(cx, handle, &view, &[action]).await;
+        assert_eq!(db.query_first::<u64, _>(&count).unwrap(), Some(remaining));
+    }
+    db.query_drop(format!("DROP TABLE `{table}`")).unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "requires a disposable MYSQL_TEST_URL"]
 async fn tab_moves_between_editable_cells(cx: &mut TestAppContext) {
     let (handle, view, options, table) = open_table(cx, false).await;
     let mut db = mysql::Conn::new(options).unwrap();
@@ -129,7 +186,7 @@ async fn tab_moves_between_editable_cells(cx: &mut TestAppContext) {
         w.press("escape", cx);
     })
     .unwrap();
-    click_actions(cx, handle, &view, &["review", "apply-changes"]).await;
+    click_actions(cx, handle, &view, &["apply-changes"]).await;
     let row: Option<(String, String)> = db
         .query_first(format!("SELECT body,note FROM `{table}`"))
         .unwrap();
@@ -203,7 +260,7 @@ async fn nullable_edits_and_draft_cancellation(cx: &mut TestAppContext) {
         w.within("popup-menu").click(1usize, cx);
     })
     .unwrap();
-    click_actions(cx, handle, &view, &["stage-row", "review", "apply-changes"]).await;
+    click_actions(cx, handle, &view, &["apply-changes"]).await;
     let rows: Vec<(i32, Option<String>)> = db
         .query(format!("SELECT * FROM `{table}` ORDER BY id"))
         .unwrap();
@@ -246,10 +303,10 @@ async fn inline_edits_and_inserts(cx: &mut TestAppContext) {
         w.input("2", cx);
         w.press("tab", cx);
         w.input("new", cx);
-        w.click("stage-row", cx);
+        w.press("enter", cx);
     })
     .unwrap();
-    click_actions(cx, handle, &view, &["review", "apply-changes"]).await;
+    click_actions(cx, handle, &view, &["apply-changes"]).await;
     let mut verify = mysql::Conn::new(options).unwrap();
     let rows: Vec<(i32, String)> = verify
         .query(format!("SELECT * FROM `{table}` ORDER BY id"))
@@ -372,7 +429,7 @@ async fn filters_and_menus_restore_the_grid_after_cancelling_an_insert(cx: &mut 
         w.click("add-row", cx);
         w.render_frame(cx);
         assert!(w.find(("insert-mode", 1usize)).visible());
-        w.click("back-to-table", cx);
+        w.click("discard", cx);
         w.render_frame(cx);
         assert!(w.try_find(("table-cell", 1usize)).is_none());
         w.click("columns", cx);
@@ -385,7 +442,7 @@ async fn filters_and_menus_restore_the_grid_after_cancelling_an_insert(cx: &mut 
         assert!(w.find(("table-cell", 1usize)).visible());
         w.click("table-more", cx);
         w.render_frame(cx);
-        w.within("popup-menu").click(3usize, cx);
+        w.within("popup-menu").click(5usize, cx);
     })
     .unwrap();
     mysql::Conn::new(options)
@@ -442,7 +499,7 @@ async fn navigate_pages_and_clear_a_filtered_json_selection(cx: &mut TestAppCont
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
         w.input("invalid", cx);
-        w.click("stage-cell", cx);
+        w.click("apply-changes", cx);
         w.render_frame(cx);
         assert!(view.read(cx).error.contains("Invalid JSON"));
         w.press("escape", cx);
@@ -450,8 +507,6 @@ async fn navigate_pages_and_clear_a_filtered_json_selection(cx: &mut TestAppCont
         assert!(!view.read(cx).editing() && !view.read(cx).dirty());
         assert!(view.read(cx).error.is_empty());
         w.click("delete-rows", cx);
-        w.render_frame(cx);
-        w.click("confirm-delete", cx);
         w.render_frame(cx);
         assert!(view.read(cx).dirty());
         w.click("discard", cx);
@@ -502,7 +557,9 @@ async fn review_and_apply_updates_a_database_row(cx: &mut TestAppContext) {
             assert!(table.dirty());
         });
         window.render_frame(cx);
-        window.click("review", cx);
+        window.click("table-more", cx);
+        window.render_frame(cx);
+        window.within("popup-menu").click(0usize, cx);
     })
     .unwrap();
     cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
@@ -544,14 +601,8 @@ async fn review_and_apply_updates_a_database_row(cx: &mut TestAppContext) {
             assert!(table.dirty());
         });
         window.render_frame(cx);
-        window.click("review", cx);
     })
     .unwrap();
-    cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
-        matches!(view.read(cx).panel, Some(ChangePanel::Review(..)))
-            || !view.read(cx).error.is_empty()
-    })
-    .await;
     verify
         .query_drop(format!(
             "UPDATE `{table}` SET body = 'external change' WHERE id = 1"
@@ -572,4 +623,43 @@ async fn review_and_apply_updates_a_database_row(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(value.as_deref(), Some("external change"));
     verify.query_drop(format!("DROP TABLE `{table}`")).unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "requires a disposable MYSQL_TEST_URL"]
+async fn recovered_changes_require_review_and_never_replay_on_load(cx: &mut TestAppContext) {
+    let (handle, view, options, table) = open_table(cx, false).await;
+    let mut db = mysql::Conn::new(options).unwrap();
+    let sql = format!("SELECT body FROM `{table}`");
+    cx.update(|cx| {
+        view.update(cx, |this, cx| {
+            this.stage(0, 1, Some("restored".into()), cx);
+            let bytes = serde_json::to_vec(&this.row_draft().unwrap()).unwrap();
+            this.changes = Changes::default();
+            let mut wrong: RowDraft = serde_json::from_slice(&bytes).unwrap();
+            wrong.request.table = "unrelated".into();
+            this.offer_recovery(wrong, cx);
+            assert!(!this.dirty());
+            this.offer_recovery(serde_json::from_slice(&bytes).unwrap(), cx);
+            assert!(this.dirty());
+        })
+    });
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("apply-changes").is_none());
+        assert!(w.find("review-recovered").visible());
+    })
+    .unwrap();
+    click_actions(cx, handle, &view, &["review-recovered"]).await;
+    assert_eq!(
+        db.query_first::<String, _>(&sql).unwrap().as_deref(),
+        Some("before")
+    );
+    click_actions(cx, handle, &view, &["apply-changes"]).await;
+    assert_eq!(
+        db.query_first::<String, _>(&sql).unwrap().as_deref(),
+        Some("restored")
+    );
+    cx.update(|cx| assert!(view.read(cx).row_draft().is_none()));
+    db.query_drop(format!("DROP TABLE `{table}`")).unwrap();
 }

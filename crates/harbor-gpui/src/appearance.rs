@@ -26,6 +26,7 @@ pub enum Backdrop {
 pub struct Settings {
     pub theme: ThemeChoice,
     pub backdrop: Backdrop,
+    pub preview_budget: harbor_core::database::PreviewBudget,
 }
 
 impl Default for Settings {
@@ -37,6 +38,7 @@ impl Default for Settings {
                 ThemeChoice::Dark
             },
             backdrop: Backdrop::Standard,
+            preview_budget: Default::default(),
         }
     }
 }
@@ -161,6 +163,26 @@ pub fn backdrop(cx: &App) -> gpui::Background {
         gpui::linear_color_stop(tint.opacity(opacity), 0.),
         gpui::linear_color_stop(theme.title_bar.opacity((opacity + 0.11).min(1.)), 1.),
     )
+}
+
+pub fn dialog_surface(
+    dialog: gpui::component::dialog::Dialog,
+    cx: &App,
+) -> gpui::component::dialog::Dialog {
+    let theme = Theme::global(cx);
+    let opacity = match settings(cx).backdrop {
+        Backdrop::Opaque => 1.0,
+        Backdrop::Subtle => 0.97,
+        Backdrop::Standard => 0.93,
+    };
+    dialog
+        .bg(theme.background.opacity(opacity))
+        .border_color(
+            theme
+                .foreground
+                .opacity(if theme.is_dark() { 0.16 } else { 0.14 }),
+        )
+        .rounded(px(16.))
 }
 
 pub fn glass(cx: &App) -> gpui::Div {

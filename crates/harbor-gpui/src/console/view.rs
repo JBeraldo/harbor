@@ -30,7 +30,11 @@ fn tool(id: &'static str, label: impl Into<SharedString>, icon: IconName) -> But
 impl Console {
     fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.busy() || self.locked;
-        let locked = busy || self.connection.is_none();
+        let locked = busy
+            || self
+                .connection
+                .as_ref()
+                .is_none_or(|c| c.session.disconnected());
         let connection = self.connection.as_ref();
         let owner = cx.weak_entity();
         let db = connection
@@ -120,15 +124,31 @@ impl Console {
                         move |menu, _, _| {
                             let save = owner.clone();
                             let rename = owner.clone();
-                            menu.item(PopupMenuItem::new("Save As…").on_click(move |_, _, cx| {
-                                let _ = save.update(cx, |_, cx| cx.emit(Event::SaveConsoleAs));
-                            }))
-                            .item(
-                                PopupMenuItem::new("Rename Console…").on_click(move |_, _, cx| {
-                                    let _ =
-                                        rename.update(cx, |_, cx| cx.emit(Event::RenameConsole));
-                                }),
-                            )
+                            let mut menu = menu;
+                            for (label, ext) in [
+                                ("Run SELECT to CSV…", "csv"),
+                                ("Run SELECT to JSON…", "json"),
+                                ("Run SELECT to SQL (query_result)…", "sql"),
+                            ] {
+                                let target = owner.clone();
+                                menu =
+                                    menu.item(PopupMenuItem::new(label).disabled(locked).on_click(
+                                        move |_, _, cx| {
+                                            let _ =
+                                                target.update(cx, |this, cx| this.stream(ext, cx));
+                                        },
+                                    ));
+                            }
+                            menu.separator()
+                                .item(PopupMenuItem::new("Save As…").on_click(move |_, _, cx| {
+                                    let _ = save.update(cx, |_, cx| cx.emit(Event::SaveConsoleAs));
+                                }))
+                                .item(PopupMenuItem::new("Rename Console…").on_click(
+                                    move |_, _, cx| {
+                                        let _ = rename
+                                            .update(cx, |_, cx| cx.emit(Event::RenameConsole));
+                                    },
+                                ))
                         }
                     }),
             )
@@ -375,14 +395,14 @@ impl Console {
             .and_then(|e| e.duration)
             .map(|ms| format!("  ·  {ms} ms"))
             .unwrap_or_default();
-        let count = if data.rows.is_empty() {
+        let count = if data.rows.is_empty() && !data.truncated {
             "Query completed successfully. No rows returned.".into()
         } else {
             format!(
                 "{} rows{}",
                 data.rows.len(),
                 if data.truncated {
-                    " · first 500 shown"
+                    " · preview limited"
                 } else {
                     ""
                 }
@@ -425,13 +445,34 @@ impl Console {
                         Button::new("export-result")
                             .small()
                             .ghost()
-                            .disabled(self.exporting)
-                            .label(if self.exporting {
-                                "Exporting…"
-                            } else {
-                                "Export CSV"
-                            })
+                            .disabled(
+                                self.exporting
+                                    || result.files.get(result.index).is_none_or(Option::is_none),
+                            )
+                            .label(
+                                if result.files.get(result.index).is_none_or(Option::is_none) {
+                                    "Full export unavailable · 64 MiB cache limit"
+                                } else if self.exporting {
+                                    "Exporting…"
+                                } else {
+                                    "Export CSV"
+                                },
+                            )
                             .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
+                    )
+                    .child(
+                        crate::appearance::action_icon(
+                            "clear-results",
+                            "Clear results and cached exports",
+                            IconName::X,
+                        )
+                        .disabled(self.busy())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.results = None;
+                            this.inspector = None;
+                            this.show_grid = false;
+                            cx.notify();
+                        })),
                     ),
             )
             .child(div().flex_1().min_h_0().child(result.grid.clone()))

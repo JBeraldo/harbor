@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::button::{Button, ButtonVariants};
 
 impl TableDelegate for Rows {
     fn columns_count(&self, _: &App) -> usize {
@@ -106,7 +107,24 @@ impl TableDelegate for Rows {
         });
         let deleted = change.is_some_and(|change| change.delete);
         let value = self.value(r, c);
+        let relationships = self.owner.upgrade().map(|grid| {
+            let grid = grid.read(cx);
+            grid.metadata.as_ref().map_or_else(Vec::new, |meta| {
+                meta.foreign_keys.iter().enumerate()
+                    .filter(|(_, key)| key.columns.contains(&self.data.columns[c]))
+                    .map(|(i, key)| {
+                        let enabled = !grid.disabled && self.changes.is_empty() && !grid.pending_inserts
+                            && !key.columns.is_empty()
+                            && key.columns.len() == key.referenced_columns.len()
+                            && self.data.foreign_key_values.get(r).is_some_and(|values| {
+                                key.columns.iter().all(|column| matches!(values.get(column), Some(value) if !matches!(value, SqlValue::Null)))
+                            });
+                        (i, format!("Follow {} → {}", key.name, key.referenced_table), enabled)
+                    }).collect::<Vec<_>>()
+            })
+        }).unwrap_or_default();
         let owner = self.owner.clone();
+        let follow_owner = self.owner.clone();
         div()
             .id(("cell", c))
             .size_full()
@@ -129,9 +147,32 @@ impl TableDelegate for Rows {
             })
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .truncate()
                     .child(value.unwrap_or("NULL").replace(['\n', '\r'], " ")),
             )
+            .when(!relationships.is_empty(), |cell| {
+                cell.children(relationships.into_iter().map(|(index, label, enabled)| {
+                    let owner = follow_owner.clone();
+                    Button::new(("follow-foreign-key", index))
+                        .ghost()
+                        .small()
+                        .size(px(28.))
+                        .rounded(px(9.))
+                        .icon(Icon::new(IconName::ExternalLink).with_size(px(16.)))
+                        .accessibility_label(label.clone())
+                        .tooltip(label)
+                        .disabled(!enabled)
+                        .on_click(move |_, _, cx| {
+                            let _ = owner.update(cx, |grid, cx| {
+                                if !grid.disabled {
+                                    cx.emit(GridEvent::Follow(r, index));
+                                }
+                            });
+                        })
+                }))
+            })
             .context_menu(move |menu, _, cx| {
                 if let Some(grid) = owner.upgrade() {
                     return grid.read(cx).menu(menu, r, c, owner.clone(), cx);

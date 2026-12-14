@@ -1,0 +1,167 @@
+use super::*;
+
+pub(super) enum Operation {
+    Backup(String),
+    Restore,
+}
+
+impl Workspace {
+    fn database_busy(
+        &mut self,
+        busy: bool,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.database_busy = busy;
+        self.handle(Event::Message(message), window, cx);
+    }
+
+    pub(super) fn transaction_action(
+        &mut self,
+        command: TransactionCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy(cx) || self.prompting {
+            return;
+        }
+        let Some(conn) = self.connection.clone() else {
+            return;
+        };
+        let session = conn.session;
+        let sql = command.sql();
+        if !command.allowed(session.policy()) {
+            return;
+        }
+        self.database_busy(true, format!("{sql}…"), window, cx);
+        crate::background::run(
+            window,
+            cx,
+            move || {
+                session
+                    .begin_query(Uuid::new_v4().to_string())?
+                    .transaction(command)
+            },
+            move |this, result, w, cx| {
+                let message = match result {
+                    Ok(()) => format!("{sql} completed · Refresh open tables"),
+                    Err(e) => e.to_string(),
+                };
+                this.database_busy(false, message, w, cx);
+            },
+        );
+    }
+
+    pub(super) fn database_file(
+        &mut self,
+        operation: Operation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy(cx) || self.table_dirty(cx) || self.prompting {
+            return;
+        }
+        let Some(conn) = self.connection.clone() else {
+            return;
+        };
+        let (db, restore) = match operation {
+            Operation::Backup(db) => (db, false),
+            Operation::Restore => {
+                let Some(db) = conn.database.clone() else {
+                    return;
+                };
+                (db, true)
+            }
+        };
+        if restore && conn.session.policy().restore == Decision::Block {
+            return;
+        }
+        self.database_busy(true, "Choosing SQL file…".into(), window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let dialog = rfd::AsyncFileDialog::new().add_filter("SQL", &["sql"]);
+            let chosen = if restore {
+                dialog.pick_file().await
+            } else {
+                dialog.set_file_name("backup.sql").save_file().await
+            };
+            let mut status = "Cancelled".to_string();
+            if let Some(file) = chosen {
+                let path = file.path().to_path_buf();
+                let target = format!(
+                    "{} · {}:{} / {}",
+                    conn.info.profile_name, conn.info.host, conn.info.port, db
+                );
+                let confirmed = if restore {
+                    let mut detail = format!(
+                        "{}\n{target}\n{}",
+                        path.display(),
+                        concat!(
+                            "This runs SQL on a separate connection. It can overwrite data, ",
+                            "affect other databases and leave partial changes on failure."
+                        )
+                    );
+                    if conn.session.policy().restore == Decision::Confirm {
+                        detail.push_str("\nTransaction state is unknown. An open transaction may conflict with the restore.");
+                    }
+                    let answer = this.update_in(cx, |_, w, cx| {
+                        w.prompt(
+                            PromptLevel::Warning,
+                            "Restore a trusted SQL dump?",
+                            Some(&detail),
+                            &["Cancel", "Restore"],
+                            cx,
+                        )
+                    });
+                    let Ok(answer) = answer else { return };
+                    matches!(answer.await, Ok(1))
+                } else {
+                    true
+                };
+                if confirmed {
+                    let _ = this.update(cx, |this, cx| {
+                        this.status = if restore {
+                            "Restoring…"
+                        } else {
+                            "Backing up…"
+                        }
+                        .into();
+                        cx.notify();
+                    });
+                    let result = cx
+                        .background_spawn(async move {
+                            conn.session
+                                .database_file(&conn.info.engine, &db, &path, restore)
+                        })
+                        .await;
+                    status = match result {
+                        Ok(()) if restore => {
+                            "Restore complete · Refresh the explorer and open tables".into()
+                        }
+                        Ok(()) => format!("Backup complete · {target}"),
+                        Err(error) => {
+                            let error = error.to_string();
+                            let title = if restore {
+                                "Restore failed. Partial changes may remain."
+                            } else {
+                                "Backup failed"
+                            };
+                            let _ = this.update_in(cx, |_, w, cx| {
+                                let _answer = w.prompt(
+                                    PromptLevel::Warning,
+                                    title,
+                                    Some(&error),
+                                    &["Close"],
+                                    cx,
+                                );
+                            });
+                            error
+                        }
+                    };
+                }
+            }
+            let _ = this.update_in(cx, |this, w, cx| this.database_busy(false, status, w, cx));
+        })
+        .detach();
+    }
+}
