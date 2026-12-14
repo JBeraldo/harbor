@@ -80,6 +80,32 @@ pub struct PageCursor {
     values: Vec<SqlValue>,
 }
 
+impl PageCursor {
+    /// Approximate retained bytes, including owned column names and key buffers.
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.order.capacity() * size_of::<(String, bool)>()
+            + self.values.capacity() * size_of::<SqlValue>()
+            + self
+                .order
+                .iter()
+                .map(|(name, _)| name.capacity())
+                .sum::<usize>()
+            + self
+                .values
+                .iter()
+                .map(|v| match v {
+                    SqlValue::Bytes(bytes) => bytes.capacity(),
+                    SqlValue::Int(s)
+                    | SqlValue::UInt(s)
+                    | SqlValue::Float(s)
+                    | SqlValue::Double(s) => s.capacity(),
+                    SqlValue::Null | SqlValue::Date(_) | SqlValue::Time(_) => 0,
+                })
+                .sum::<usize>()
+    }
+}
+
 pub struct TablePageQuery<'a> {
     pub database: &'a str,
     pub table: &'a str,

@@ -14,6 +14,8 @@ use mysql::{
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
+// Conservative per-row allowance for the parallel preview vectors and spare capacity.
+const PREVIEW_ROW_OVERHEAD: usize = 192;
 const MAX_QUERY_EXPORT_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) struct LimitedExport {
@@ -328,7 +330,10 @@ pub(super) fn collect_result_set<T: Protocol>(
         {
             *export = None;
         }
-        if truncated || rows.len() == limit || budget.as_deref().is_some_and(|b| *b < 192) {
+        if truncated
+            || rows.len() == limit
+            || budget.as_deref().is_some_and(|b| *b < PREVIEW_ROW_OVERHEAD)
+        {
             truncated = true;
             continue;
         }
@@ -357,7 +362,7 @@ pub(super) fn collect_result_set<T: Protocol>(
         // Budget retained preview data, independent of the full CSV spool. Include
         // row vectors and per-cell string headers and flags, not just text lengths.
         if let Some(left) = budget.as_deref_mut() {
-            let cost = 192
+            let cost = PREVIEW_ROW_OVERHEAD
                 + values
                     .iter()
                     .map(|v| size_of::<String>() + v.capacity() + 2)

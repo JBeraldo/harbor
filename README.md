@@ -32,6 +32,22 @@ configuration directory (`~/.config/com.example.harbor` on Linux). They are
 not converted automatically; copy each entry’s `query` text into an SQL file
 if you want to keep using it in Harbor.
 
+## Recover unsaved work
+
+The primary window’s **More actions** menu has separate options for unsaved
+SQL and staged table values. Both are off by default. **Recover Staged Table
+Values Locally** saves row keys and changes in the unencrypted
+`workspace-gpui.json` file in Harbor’s configuration directory. It covers
+regular table tabs. Related-row tabs and text still in a cell editor are
+excluded. A crash before the next autosave can lose the latest change.
+
+To recover changes, reconnect to the same profile, endpoint and account and
+open the original table. Choose **Review changes** or **Discard**. Harbor
+never applies a recovered draft automatically. Verify whether an earlier
+commit succeeded, especially for inserts, before choosing **Apply**.
+Turning off table recovery clears stored table drafts, including those from
+other profiles.
+
 ## Session controls
 
 With a SQL console active, hover the transaction icons in the top toolbar
@@ -56,10 +72,19 @@ SQL. Both settings disallow startup SQL and take effect on connection.
 Use a database account with restricted grants for enforcement. Client
 checks cannot establish what a stored function does.
 
+If the connection drops, reconnect through Connection Manager. Harbor does
+not replay statements. Check for changes that may have committed before the
+connection failed. Cancelling an import also leaves completed batches intact.
+
 ## Export and backup
 
+**Settings → SQL preview memory** selects an estimated 8, 32 or 64 MiB
+budget per new console batch. The default is 32 MiB. Each result shows
+up to 500 rows and can stop sooner if the batch runs out of preview space.
+**Clear results and cached exports** releases the batch from the console.
+
 **Export CSV** on a console result saves the cached result, including rows
-beyond the 500-row preview, when available. The temporary cache is limited
+beyond the preview, when available. The temporary cache is limited
 to 64 MiB per batch. For larger data, choose **Console actions → Run SELECT
 to…** to execute the selection or document once and stream it directly to
 disk. This runs a new query and can see newer data. The query timeout still
@@ -171,6 +196,17 @@ interactive connection for these reads, as do servers that refuse another
 connection. Consoles share a completion snapshot for up to 30 seconds.
 Successful single SELECT, SHOW, DESCRIBE and DESC queries can reuse it.
 Batches, errors and unrecognized statements invalidate it for the next request.
+
+See [Database runtime decisions](docs/architecture/database-runtime.md)
+for grid and contention benchmarks, cache limits, cancellation and recovery.
+[Workspace events](crates/harbor-gpui/src/workspace/events.rs) route commands
+from the native menus and child views. [Shared controls](crates/harbor-gpui/src/components.rs)
+provide buttons, dialogs and confirmation prompts.
+
+Set `HARBOR_DIAGNOSTICS=1` before launching Harbor to emit JSON events to
+standard error. They include query timings, preview counts, connection and
+cancellation outcomes, and interactive lock waits of at least 10 ms. These
+events omit SQL text, credentials, row contents and server error messages.
 
 Run the workspace tests without a database server.
 

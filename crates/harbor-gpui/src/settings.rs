@@ -13,7 +13,7 @@ use gpui_kit::{
 pub fn open(window: &mut Window, cx: &mut App) {
     let panel = cx.new(|_| SettingsPanel { error: None });
     window.open_dialog(cx, move |dialog, _, cx| {
-        appearance::dialog_surface(dialog, cx)
+        crate::components::dialog_surface(dialog, cx)
             .title("Settings")
             .width(px(620.))
             .centered()

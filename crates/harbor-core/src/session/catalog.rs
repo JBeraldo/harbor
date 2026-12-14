@@ -25,6 +25,64 @@ pub struct ExplorerCatalog {
     pub events: Vec<String>,
 }
 
+impl ExplorerCatalog {
+    /// Estimate owned payloads once on the catalog reader, excluding map node overhead.
+    pub fn retained_bytes(&self) -> usize {
+        fn strings(values: &Vec<String>) -> usize {
+            values.capacity() * size_of::<String>()
+                + values.iter().map(String::capacity).sum::<usize>()
+        }
+
+        let names = [
+            &self.tables,
+            &self.views,
+            &self.functions,
+            &self.procedures,
+            &self.events,
+        ]
+        .into_iter()
+        .map(strings)
+        .sum::<usize>();
+        let groups = self
+            .triggers
+            .iter()
+            .chain(&self.indexes)
+            .map(|(name, values)| {
+                size_of::<(String, Vec<String>)>() + name.capacity() + strings(values)
+            })
+            .sum::<usize>();
+        let pairs = self
+            .columns
+            .iter()
+            .chain(&self.constraints)
+            .map(|(name, values)| {
+                size_of::<(String, Vec<(String, String)>)>()
+                    + name.capacity()
+                    + values.capacity() * size_of::<(String, String)>()
+                    + values
+                        .iter()
+                        .map(|(a, b)| a.capacity() + b.capacity())
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+        size_of::<Self>() + names + groups + pairs
+    }
+}
+
+#[test]
+fn catalog_estimate_includes_nested_buffers_and_unused_capacity() {
+    let mut data = ExplorerCatalog::default();
+    let empty = data.retained_bytes();
+    data.tables.push(String::with_capacity(200));
+    data.triggers
+        .insert("users".into(), vec![String::with_capacity(300)]);
+    data.columns.insert(
+        "users".into(),
+        vec![("name".into(), String::with_capacity(500))],
+    );
+    assert!(data.retained_bytes() >= empty + 1000);
+}
+
 struct Snapshot {
     database: String,
     generation: u64,

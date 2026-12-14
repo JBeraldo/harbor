@@ -9,6 +9,16 @@ pub(crate) struct RowDraft {
     pub(super) request: TableChangeRequest,
 }
 
+impl RowDraft {
+    pub(crate) fn matches(&self, connection: &Connection, spec: &TableSpec) -> bool {
+        spec.equality_filters.is_empty()
+            && self.profile == connection.profile_id
+            && self.request.database == spec.database
+            && self.request.table == spec.table
+            && self.target == connection.session.recovery_target()
+    }
+}
+
 impl TableView {
     pub(crate) fn row_draft(&self) -> Option<RowDraft> {
         if !self.dirty() || !self.spec.equality_filters.is_empty() {
@@ -24,12 +34,7 @@ impl TableView {
     // Keep the original keys and optimistic row versions. Row indices from the
     // previous process are invalid even when the current page looks identical.
     pub(crate) fn offer_recovery(&mut self, draft: RowDraft, cx: &mut Context<Self>) {
-        if draft.profile != self.connection.profile_id
-            || draft.target != self.connection.session.recovery_target()
-            || draft.request.database != self.spec.database
-            || draft.request.table != self.spec.table
-            || self.dirty()
-        {
+        if !draft.matches(&self.connection, &self.spec) || self.dirty() {
             self.error = "Saved changes belong to a different account, endpoint or table.".into();
         } else {
             self.recovered = Some(draft);
@@ -53,6 +58,7 @@ impl TableView {
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.recovered = None;
+                        cx.emit(Event::RowDraftChanged);
                         this.error.clear();
                         this.changed(cx);
                     })),

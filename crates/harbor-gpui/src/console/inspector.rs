@@ -1,4 +1,4 @@
-use crate::appearance::action_icon;
+use crate::components::action_icon;
 use gpui_kit::{
     AppContext, ClipboardItem, Context, Entity, EventEmitter, IntoElement, Window,
     component::{

@@ -1,5 +1,6 @@
 mod database;
 mod events;
+pub(crate) use events::Event;
 mod files;
 mod persistence;
 mod policy;
@@ -8,7 +9,7 @@ mod session;
 mod view;
 
 use crate::{
-    Connection, Event, TableSpec, config_dir, console::Console, explorer::Explorer, open_workspace,
+    Connection, TableSpec, config_dir, console::Console, explorer::Explorer, open_workspace,
     tables::TableView,
 };
 use gpui_kit::{
@@ -122,41 +123,15 @@ pub fn set_macos_menus(cx: &mut App) {
     gpui_kit::actions!(harbor, [Quit, ShowQueryHistory]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-    cx.on_action(|_: &NewConsole, cx| {
-        with_active_workspace(cx, |workspace, window, cx| {
-            workspace.new_console(String::new(), None, window, cx);
-        });
-    });
-    cx.on_action(|_: &OpenSql, cx| with_active_workspace(cx, Workspace::open_file));
-    cx.on_action(|_: &SaveSql, cx| {
-        with_active_workspace(cx, |workspace, window, cx| {
-            workspace.save_file(false, window, cx)
-        });
-    });
-    cx.on_action(|_: &SaveAs, cx| {
-        with_active_workspace(cx, |workspace, window, cx| {
-            workspace.save_file(true, window, cx)
-        });
-    });
     cx.on_action(|_: &NewWindow, cx| open_workspace(false, cx));
-    cx.on_action(|_: &OpenSettings, cx| {
-        with_active_workspace(cx, |_, window, cx| crate::settings::open(window, cx));
-    });
-    cx.on_action(|_: &CloseTab, cx| {
-        with_active_workspace(cx, |workspace, window, cx| {
-            workspace.request_close(Some(workspace.active.clone()), window, cx);
-        });
-    });
-    cx.on_action(|_: &CloseWindow, cx| {
-        with_active_workspace(cx, |workspace, window, cx| {
-            workspace.request_close(None, window, cx)
-        });
-    });
-    cx.on_action(|_: &ShowQueryHistory, cx| {
-        with_active_workspace(cx, |workspace, window, cx| {
-            workspace.open_library(Panel::History, window, cx);
-        });
-    });
+    cx.on_action(|_: &NewConsole, cx| dispatch(cx, Event::NewConsole(String::new())));
+    cx.on_action(|_: &OpenSql, cx| dispatch(cx, Event::OpenSql));
+    cx.on_action(|_: &SaveSql, cx| dispatch(cx, Event::SaveConsole { save_as: false }));
+    cx.on_action(|_: &SaveAs, cx| dispatch(cx, Event::SaveConsole { save_as: true }));
+    cx.on_action(|_: &OpenSettings, cx| dispatch(cx, Event::OpenSettings));
+    cx.on_action(|_: &CloseTab, cx| dispatch(cx, Event::CloseActiveTab));
+    cx.on_action(|_: &CloseWindow, cx| dispatch(cx, Event::CloseWindow));
+    cx.on_action(|_: &ShowQueryHistory, cx| dispatch(cx, Event::OpenLibrary(Panel::History)));
     cx.set_menus([
         Menu::new("Harbor").items([
             MenuItem::action("Settings…", OpenSettings),
@@ -191,10 +166,7 @@ pub fn set_macos_menus(cx: &mut App) {
 }
 
 #[cfg(target_os = "macos")]
-fn with_active_workspace(
-    cx: &mut App,
-    update: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-) {
+fn dispatch(cx: &mut App, event: Event) {
     let Some(window) = cx.active_window() else {
         return;
     };
@@ -204,7 +176,7 @@ fn with_active_workspace(
             if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
                 && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
             {
-                workspace.update(cx, |workspace, cx| update(workspace, window, cx));
+                workspace.update(cx, |workspace, cx| workspace.handle(event, window, cx));
             }
         });
     });
@@ -225,6 +197,8 @@ pub struct Workspace {
     layout: Layout,
     recover: bool,
     recover_rows: bool,
+    // Recovery must outlive the last workspace layout, which may be a different profile.
+    waiting_drafts: std::collections::BTreeMap<String, crate::tables::RowDraft>,
     session_path: Option<PathBuf>,
     pending: Option<Session>,
     database_busy: bool,
@@ -280,6 +254,10 @@ impl Workspace {
                 .map(|s| s.layout.clone())
                 .unwrap_or_default(),
             recover_rows: restored.as_ref().is_some_and(|s| s.recover_rows),
+            waiting_drafts: restored
+                .as_mut()
+                .map(|s| std::mem::take(&mut s.staged))
+                .unwrap_or_default(),
             recover: restored.as_ref().is_some_and(|s| s.recover),
             session_path: path,
             pending: None,
@@ -314,44 +292,20 @@ impl Workspace {
         }
         let owner = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = owner.update(cx, |this, cx| this.request_close(None, window, cx));
+            let _ = owner.update(cx, |this, cx| this.handle(Event::CloseWindow, window, cx));
             false
         });
         this
     }
 
-    fn listen<T: EventEmitter<Event> + 'static>(
-        entity: &Entity<T>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        cx.subscribe_in(entity, window, |this, _, event: &Event, window, cx| {
-            this.handle(event.clone(), window, cx);
-        })
-        .detach();
-    }
-
     fn active_tab(&self) -> Option<&Tab> {
         self.tabs.iter().find(|t| t.id() == self.active)
     }
-    fn editing(&self, cx: &App) -> bool {
-        self.tabs
-            .iter()
-            .any(|t| matches!(t,Tab::Table{view,..} if view.read(cx).editing()))
-    }
-    fn table_dirty(&self, cx: &App) -> bool {
-        self.tabs
-            .iter()
-            .any(|t| matches!(t, Tab::Table { .. }) && t.dirty(cx))
-    }
     fn busy(&self, cx: &App) -> bool {
-        self.database_busy
-            || self.file_busy
-            || self.explorer.read(cx).busy()
-            || self.tabs.iter().any(|t| t.busy(cx))
+        self.activity(cx).busy()
     }
     fn may_switch(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.editing(cx) {
+        if self.activity(cx).editing {
             self.status = "Finish the current cell edit before switching tabs.".into();
             cx.notify();
             return false;

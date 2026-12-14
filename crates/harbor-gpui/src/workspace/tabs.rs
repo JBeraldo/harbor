@@ -50,6 +50,31 @@ impl Tab {
 }
 
 impl Workspace {
+    pub(super) fn select(&mut self, id: String, beside: bool, cx: &mut Context<Self>) {
+        if !self.may_switch(cx) {
+            return;
+        }
+        if beside {
+            if self.active != id
+                && matches!(self.active_tab(), Some(Tab::Table { .. }))
+                && self
+                    .tabs
+                    .iter()
+                    .any(|t| t.id() == id && matches!(t, Tab::Table { .. }))
+            {
+                self.beside = Some(id);
+            }
+        } else {
+            self.active = id;
+            self.beside = None;
+            self.renaming = None;
+            if let Some(Tab::Sql { view, .. }) = self.active_tab() {
+                view.update(cx, |console, cx| console.activate(self.layout.height, cx));
+            }
+        }
+        cx.notify();
+    }
+
     fn insert_tab(&mut self, tab: Tab) {
         let i = self
             .tabs
@@ -139,6 +164,7 @@ impl Workspace {
         )
         .detach();
         self.insert_tab(Tab::Sql { doc, view });
+        self.sync_controls(cx);
         cx.notify();
     }
 
@@ -166,20 +192,30 @@ impl Workspace {
                         if spec.ddl {
                             view.update(cx, |v, cx| v.show_ddl(window, cx));
                         }
-                        self.active = id.clone();
-                        self.beside = None;
-                        self.renaming = None;
-                        cx.notify();
+                        self.select(id.clone(), false, cx);
                         return;
                     }
                 }
             }
         }
+        let draft = if self.recover_rows && !conn.session.read_only() {
+            self.waiting_drafts
+                .iter()
+                .find(|(_, draft)| draft.matches(&conn, &spec))
+                .map(|(key, _)| key.clone())
+                .and_then(|key| self.waiting_drafts.remove(&key))
+        } else {
+            None
+        };
         let view = cx.new(|cx| TableView::new(spec, conn, window, cx));
+        if let Some(draft) = draft {
+            view.update(cx, |table, cx| table.offer_recovery(draft, cx));
+        }
         view.update(cx, |v, cx| v.set_dock_right(self.layout.right, cx));
         Self::listen(&view, window, cx);
         let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
         self.insert_tab(Tab::Table { id, view });
+        self.sync_controls(cx);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -228,15 +264,15 @@ impl Workspace {
             return;
         }
         self.prompting = true;
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = crate::components::confirm(
+            window,
             "Close selected tabs and discard unsaved changes?",
             None,
-            &["Cancel", "Discard and close"],
+            "Discard and close",
             cx,
         );
         cx.spawn_in(window, async move |view, cx| {
-            let discard = matches!(answer.await, Ok(1));
+            let discard = answer.await;
             let _ = view.update_in(cx, |this, window, cx| {
                 this.prompting = false;
                 if discard {
@@ -311,15 +347,9 @@ impl Workspace {
             None => "Close Harbor and discard unsaved SQL and unapplied edits?",
         };
         self.prompting = true;
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            message,
-            None,
-            &["Cancel", "Discard and close"],
-            cx,
-        );
+        let answer = crate::components::confirm(window, message, None, "Discard and close", cx);
         cx.spawn_in(window, async move |view, cx| {
-            let discard = matches!(answer.await, Ok(1));
+            let discard = answer.await;
             let _ = view.update_in(cx, |this, window, cx| {
                 this.prompting = false;
                 if discard {
@@ -359,7 +389,8 @@ impl Workspace {
                 self.beside = None;
             }
             self.schedule_save(cx);
-            self.handle(Event::Changed, window, cx);
+            self.sync_controls(cx);
+            cx.notify();
         } else if !self.busy(cx) {
             self.save_and_close(window, cx);
         }

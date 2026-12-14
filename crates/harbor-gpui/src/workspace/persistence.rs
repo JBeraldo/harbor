@@ -70,6 +70,10 @@ impl Workspace {
             layout: self.layout.clone(),
             ..Default::default()
         };
+        // Closing discards only drafts the user could see and confirm.
+        if self.recover_rows {
+            session.staged.clone_from(&self.waiting_drafts);
+        }
         session.tab_order = self.tabs.iter().map(|tab| tab.id().to_owned()).collect();
         for tab in &self.tabs {
             match tab {
@@ -85,7 +89,12 @@ impl Workspace {
                             && !closing
                             && let Some(draft) = view.read(cx).row_draft()
                         {
-                            session.staged.insert(id.clone(), draft);
+                            let key = if session.staged.contains_key(id) {
+                                Uuid::new_v4().to_string()
+                            } else {
+                                id.clone()
+                            };
+                            session.staged.insert(key, draft);
                         }
                     }
                 }
@@ -104,9 +113,6 @@ impl Workspace {
             session.tab_order = order;
             session.active = pending.active.clone();
             session.tables = pending.tables.clone();
-            if self.recover_rows && !closing {
-                session.staged.clone_from(&pending.staged);
-            }
         }
         session
     }
@@ -161,8 +167,42 @@ impl Workspace {
         self.toggle_recovery(false, cx);
     }
 
-    pub(super) fn toggle_rows(&mut self, cx: &mut Context<Self>) {
-        self.toggle_recovery(true, cx);
+    pub(super) fn request_row_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saves.pending() || self.prompting || self.session_path.is_none() {
+            return;
+        }
+        if self.recover_rows && self.waiting_drafts.is_empty() {
+            return self.toggle_recovery(true, cx);
+        }
+        let (title, detail, action) = if self.recover_rows {
+            (
+                "Delete unopened table drafts?",
+                "Turning recovery off also deletes locally stored changes from other connections.",
+                "Delete drafts",
+            )
+        } else {
+            (
+                "Save staged table values on this device?",
+                concat!(
+                    "Harbor will save row keys and changes from regular table tabs in the workspace file. ",
+                    "The file is unencrypted. Anyone with access to it can read these values."
+                ),
+                "Enable recovery",
+            )
+        };
+        self.prompting = true;
+        let answer = crate::components::confirm(window, title, Some(detail), action, cx);
+        cx.spawn(async move |view, cx| {
+            let confirmed = answer.await;
+            let _ = view.update(cx, |this, cx| {
+                this.prompting = false;
+                if confirmed {
+                    this.toggle_recovery(true, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn toggle_recovery(&mut self, rows: bool, cx: &mut Context<Self>) {
@@ -186,9 +226,7 @@ impl Workspace {
                         "Saving staged table values locally for recovery.".into()
                     }
                     Ok(()) if rows => {
-                        if let Some(pending) = &mut this.pending {
-                            pending.staged.clear();
-                        }
+                        this.waiting_drafts.clear();
                         "Table recovery off. Stored table drafts removed.".into()
                     }
                     Ok(()) if this.recover => "Saving unsaved SQL locally for recovery.".into(),
@@ -248,6 +286,27 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    fn only_draft_events_debounce_row_recovery(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::init);
+        let dir = tempfile::tempdir().unwrap();
+        cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(false, window, cx));
+            workspace.update(cx, |workspace, cx| {
+                workspace.session_path = Some(dir.path().join("session.json"));
+                workspace.handle(Event::RowDraftChanged, window, cx);
+                assert!(workspace.saves.debounce.is_none());
+                workspace.recover_rows = true;
+                workspace.handle(Event::Message("Ready".into()), window, cx);
+                workspace.handle(Event::ActivityChanged, window, cx);
+                assert!(workspace.saves.debounce.is_none());
+                workspace.handle(Event::RowDraftChanged, window, cx);
+                assert!(workspace.saves.debounce.is_some());
+            });
+            gpui_kit::base::Root::new(workspace, window, cx)
+        });
+    }
 
     #[test]
     fn late_autosave_cannot_restore_discarded_drafts() {

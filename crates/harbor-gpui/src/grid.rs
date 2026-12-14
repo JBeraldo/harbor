@@ -1,6 +1,7 @@
+mod data;
 mod selection;
 mod view;
-use crate::appearance::action_icon;
+use crate::components::action_icon;
 use gpui_kit::{
     App, AppContext, ClipboardItem, Context, Entity, EventEmitter, IntoElement, Modifiers,
     SharedString, WeakEntity, Window,
@@ -68,14 +69,6 @@ struct Rows {
     selection: Selection,
 }
 
-fn tsv_cell(value: &str) -> String {
-    if value.contains(['\t', '\r', '\n', '"']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_owned()
-    }
-}
-
 impl Rows {
     fn draft_rows(&self) -> usize {
         usize::from(matches!(self.editor, Some(GridEditor::Insert { .. })))
@@ -105,32 +98,18 @@ impl Rows {
     }
 
     fn filter(&mut self, query: &str) {
-        let needle = query.to_lowercase();
-        self.visible = (0..self.data.rows.len())
-            .filter(|&row| {
-                needle.is_empty()
-                    || (0..self.data.columns.len())
-                        .any(|col| self.display(row, col).to_lowercase().contains(&needle))
-            })
-            .collect();
+        self.visible = data::matching_rows(
+            self.data.rows.len(),
+            self.data.columns.len(),
+            query,
+            |r, c| self.display(r, c),
+        );
     }
 
     fn tsv(&self, indices: &[usize]) -> String {
-        let mut lines = vec![
-            self.columns
-                .iter()
-                .map(|&col| tsv_cell(&self.data.columns[col]))
-                .collect::<Vec<_>>()
-                .join("\t"),
-        ];
-        lines.extend(indices.iter().map(|&row| {
-            self.columns
-                .iter()
-                .map(|&col| tsv_cell(self.display(row, col)))
-                .collect::<Vec<_>>()
-                .join("\t")
-        }));
-        lines.join("\n")
+        data::tsv(&self.data.columns, &self.columns, indices, |r, c| {
+            self.display(r, c)
+        })
     }
 }
 
@@ -466,11 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn tsv_preserves_quotes_and_newlines() {
-        assert_eq!(tsv_cell("line\n\"next\""), "\"line\n\"\"next\"\"\"");
-        assert_eq!(tsv_cell("NULL"), "NULL");
-    }
-    #[test]
     fn range_follows_filtered_order_and_control_toggles() {
         let mut s = Selection::default();
         let order = [4, 7, 10, 14];
@@ -495,5 +469,29 @@ mod tests {
         );
         assert_eq!(s.rows, BTreeSet::from([7, 14]));
         assert_eq!(s.cell, None);
+    }
+}
+
+#[cfg(test)]
+mod data_tests {
+    use super::data::*;
+    #[test]
+    fn matches_mixed_case_and_unicode_in_displayed_values() {
+        let cells = [["Before", "ABC"], ["NULL", "Été"], ["changed", "aBc"]];
+        let search = |query| matching_rows(3, 2, query, |r, c| cells[r][c]);
+        assert_eq!(search("AbC"), [0, 2]);
+        assert_eq!(search("été"), [1]);
+        assert_eq!(search("null"), [1]);
+        assert_eq!(search(""), [0, 1, 2]);
+    }
+
+    #[test]
+    fn tsv_respects_column_order_and_escapes_headers_and_cells() {
+        let headers = ["first".into(), "a\tb".into()];
+        let data = [["0", "x"], ["NULL", "line\n\"next\""]];
+        assert_eq!(
+            tsv(&headers, &[1, 0], &[1], |r, c| data[r][c]),
+            "\"a\tb\"\tfirst\n\"line\n\"\"next\"\"\"\tNULL"
+        );
     }
 }

@@ -13,7 +13,7 @@ pub(super) fn open(
     let title = format!("Schema diagram · {db}");
     let diagram = cx.new(|cx| Diagram::new(connection, db, initial, window, cx));
     window.open_dialog(cx, move |dialog, window, cx| {
-        crate::appearance::dialog_surface(dialog, cx)
+        crate::components::dialog_surface(dialog, cx)
             .title(title.clone())
             .width(window.viewport_size().width - px(40.))
             .centered()

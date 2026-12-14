@@ -3388,6 +3388,7 @@ name = "harbor-gpui"
 version = "0.3.0"
 dependencies = [
  "chrono",
+ "criterion",
  "dirs 6.0.0",
  "gpui-kit",
  "harbor-core",

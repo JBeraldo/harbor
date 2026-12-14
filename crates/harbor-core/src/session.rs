@@ -23,7 +23,7 @@ use crate::{
     },
     transfer::{self, ExportRequest, ImportRequest, Outcome, Progress, Tasks},
 };
-pub use catalog::CompletionSchema;
+pub use catalog::{CompletionSchema, ExplorerCatalog};
 use mysql::{Conn, Opts, prelude::Queryable};
 use std::sync::{Arc, Mutex, MutexGuard};
 

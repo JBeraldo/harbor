@@ -40,7 +40,7 @@ impl Console {
         } else {
             Some(panel)
         };
-        cx.emit(Event::Changed);
+        cx.emit(Event::ActivityChanged);
         match self.panel {
             Some(Panel::History) => self.load_history(false, cx),
             None => {}
@@ -52,18 +52,18 @@ impl Console {
         if self.busy() || self.locked || self.library_busy {
             return;
         }
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = crate::components::confirm(
+            window,
             "Clear saved query history?",
             Some("This removes all recent SQL from this device."),
-            &["Cancel", "Clear"],
+            "Clear",
             cx,
         );
         self.confirming = true;
-        cx.emit(Event::Changed);
+        cx.emit(Event::ActivityChanged);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let clear = matches!(answer.await, Ok(1));
+            let clear = answer.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.confirming = false;
                 if clear {
@@ -71,7 +71,7 @@ impl Console {
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     this.load_history(true, cx);
                 }
-                cx.emit(Event::Changed);
+                cx.emit(Event::ActivityChanged);
                 cx.notify();
             });
         })
@@ -141,7 +141,7 @@ impl Console {
                             editor.focus(window, cx);
                         });
                         this.panel = None;
-                        cx.emit(Event::Changed);
+                        cx.emit(Event::ActivityChanged);
                         cx.notify();
                     })),
             );
@@ -200,7 +200,7 @@ impl Console {
                             .tooltip("Close library")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.panel = None;
-                                cx.emit(Event::Changed);
+                                cx.emit(Event::ActivityChanged);
                                 cx.notify();
                             })),
                     ),

@@ -1,7 +1,7 @@
 use super::*;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
-    CursorStyle, IntoElement, MouseButton, Render, SharedString,
+    CursorStyle, IntoElement, MouseButton, Render,
     assets::IconName,
     component::{
         Disableable, Icon, Selectable, Sizable,
@@ -17,15 +17,7 @@ use gpui_kit::{
     px, relative,
 };
 
-fn tool(id: &'static str, label: impl Into<SharedString>, icon: IconName) -> Button {
-    Button::new(id)
-        .small()
-        .rounded(px(14.))
-        .h(px(28.))
-        .ghost()
-        .icon(Icon::new(icon))
-        .label(label)
-}
+use crate::components::{labeled_action as tool, small_icon};
 
 impl Console {
     fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -141,7 +133,9 @@ impl Console {
                             }
                             menu.separator()
                                 .item(PopupMenuItem::new("Save As…").on_click(move |_, _, cx| {
-                                    let _ = save.update(cx, |_, cx| cx.emit(Event::SaveConsoleAs));
+                                    let _ = save.update(cx, |_, cx| {
+                                        cx.emit(Event::SaveConsole { save_as: true })
+                                    });
                                 }))
                                 .item(PopupMenuItem::new("Rename Console…").on_click(
                                     move |_, _, cx| {
@@ -376,11 +370,7 @@ impl Console {
                     .text_xs()
                     .child(tabs)
                     .child(
-                        Button::new("hide-output")
-                            .small()
-                            .ghost()
-                            .tooltip("Hide Database Output")
-                            .icon(Icon::new(IconName::Minus))
+                        small_icon("hide-output", "Hide Database Output", IconName::Minus)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_output(cx))),
                     ),
             );
@@ -461,7 +451,7 @@ impl Console {
                             .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
                     )
                     .child(
-                        crate::appearance::action_icon(
+                        crate::components::action_icon(
                             "clear-results",
                             "Clear results and cached exports",
                             IconName::X,

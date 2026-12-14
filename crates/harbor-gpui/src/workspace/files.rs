@@ -14,6 +14,7 @@ impl Workspace {
             return;
         }
         self.file_busy = true;
+        self.sync_controls(cx);
         cx.notify();
         cx.spawn_in(window, async move |owner, cx| {
             let chosen = rfd::AsyncFileDialog::new()
@@ -33,6 +34,7 @@ impl Workspace {
             };
             let _ = owner.update_in(cx, |this, window, cx| {
                 this.file_busy = false;
+                this.sync_controls(cx);
                 match file {
                     Some(Ok((path, sql))) => {
                         if !this.may_switch(cx) {
@@ -74,6 +76,7 @@ impl Workspace {
         let default_path = doc.path.clone();
         let current = if save_as { None } else { default_path.clone() };
         self.file_busy = true;
+        self.sync_controls(cx);
         cx.notify();
         cx.spawn_in(window, async move |owner, cx| {
             let target = if current.is_some() {
@@ -108,6 +111,7 @@ impl Workspace {
             };
             let _ = owner.update_in(cx, |this, _, cx| {
                 this.file_busy = false;
+                this.sync_controls(cx);
                 match result {
                     Some(Ok((path, saved))) => {
                         if let Some(Tab::Sql { doc, .. }) =

@@ -1,5 +1,5 @@
 use gpui_kit::{
-    App, Global, Hsla, ParentElement, Styled, Window,
+    App, Global, Hsla, Window,
     component::{Theme, ThemeMode},
     px, rgb,
 };
@@ -163,102 +163,6 @@ pub fn backdrop(cx: &App) -> gpui::Background {
         gpui::linear_color_stop(tint.opacity(opacity), 0.),
         gpui::linear_color_stop(theme.title_bar.opacity((opacity + 0.11).min(1.)), 1.),
     )
-}
-
-pub fn dialog_surface(
-    dialog: gpui::component::dialog::Dialog,
-    cx: &App,
-) -> gpui::component::dialog::Dialog {
-    let theme = Theme::global(cx);
-    let opacity = match settings(cx).backdrop {
-        Backdrop::Opaque => 1.0,
-        Backdrop::Subtle => 0.97,
-        Backdrop::Standard => 0.93,
-    };
-    dialog
-        .bg(theme.background.opacity(opacity))
-        .border_color(
-            theme
-                .foreground
-                .opacity(if theme.is_dark() { 0.16 } else { 0.14 }),
-        )
-        .rounded(px(16.))
-}
-
-pub fn glass(cx: &App) -> gpui::Div {
-    let theme = Theme::global(cx);
-    gpui_kit::component::h_flex()
-        .flex_none()
-        .rounded_full()
-        .border_1()
-        .border_color(theme.foreground.opacity(0.09))
-        .bg(if theme.is_dark() {
-            theme.foreground.opacity(0.08)
-        } else {
-            theme.background.opacity(0.58)
-        })
-        .shadow_xs()
-        .p(px(2.))
-}
-
-pub fn section(label: &'static str, cx: &App) -> gpui::Div {
-    gpui::div()
-        .pl_2()
-        .py_1()
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(Theme::global(cx).muted_foreground)
-        .child(label)
-}
-
-pub fn sidebar_item(
-    id: &'static str,
-    label: &'static str,
-    icon: gpui::assets::IconName,
-    cx: &App,
-) -> gpui::component::button::Button {
-    use gpui::component::{
-        Icon, Sizable,
-        button::{Button, ButtonVariants},
-        h_flex,
-    };
-    Button::new(id)
-        .ghost()
-        .rounded(px(10.))
-        .w_full()
-        .h(px(35.))
-        .accessibility_label(label)
-        .child(
-            h_flex()
-                .w_full()
-                .gap_3()
-                .child(
-                    Icon::new(icon)
-                        .with_size(px(17.))
-                        .text_color(Theme::global(cx).link),
-                )
-                .child(label),
-        )
-}
-
-pub fn action_icon(
-    id: &'static str,
-    label: impl Into<gpui::SharedString>,
-    icon: gpui::assets::IconName,
-) -> gpui::component::button::Button {
-    use gpui::component::{
-        Icon, Sizable,
-        button::{Button, ButtonVariants},
-    };
-    let label = label.into();
-    Button::new(id)
-        .ghost()
-        .small()
-        .size(px(28.))
-        .rounded(px(9.))
-        .icon(Icon::new(icon).with_size(px(16.)))
-        .accessibility_label(label.clone())
-        .tooltip(label)
 }
 
 #[cfg(test)]

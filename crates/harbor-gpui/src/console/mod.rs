@@ -9,7 +9,7 @@ use crate::{
     grid::{Grid, GridEvent},
 };
 use gpui_kit::{
-    App, AppContext, Context, Entity, EventEmitter, KeyBinding, PromptLevel, Window,
+    App, AppContext, Context, Entity, EventEmitter, KeyBinding, Window,
     component::input::{EditorState, InputEvent, InputState},
 };
 use harbor_core::{
@@ -353,27 +353,27 @@ impl Console {
             return self.run(sql, window, cx);
         }
         self.confirming = true;
-        cx.emit(Event::Changed);
+        cx.emit(Event::ActivityChanged);
         cx.notify();
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = crate::components::confirm(
+            window,
             if production {
                 "Run SQL on production?"
             } else {
                 "Run potentially destructive SQL?"
             },
             Some(&sql),
-            &["Cancel", "Run SQL"],
+            "Run SQL",
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
-            let accepted = matches!(answer.await, Ok(1));
+            let accepted = answer.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.confirming = false;
                 if accepted {
                     this.run(sql, window, cx);
                 }
-                cx.emit(Event::Changed);
+                cx.emit(Event::ActivityChanged);
                 cx.notify();
             });
         })

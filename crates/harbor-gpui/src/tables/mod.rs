@@ -1,4 +1,4 @@
-use crate::appearance::action_icon;
+use crate::components::action_icon;
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 mod changes;
 mod completion;
+mod cursors;
 mod recovery;
 mod schema;
 pub(crate) use recovery::RowDraft;
@@ -20,7 +21,7 @@ use crate::{
 use changes::{ChangePanel, Changes, Inspection};
 use completion::FilterCompletions;
 use gpui_kit::{
-    App, AppContext, Context, Entity, EventEmitter, IntoElement, SharedString, Window,
+    App, AppContext, Context, Entity, EventEmitter, IntoElement, Window,
     component::{
         Disableable, Sizable,
         button::{Button, ButtonVariants},
@@ -42,20 +43,7 @@ use schema::Schema;
 use std::{collections::BTreeMap, sync::Arc};
 use transfer::Csv;
 
-fn btn(id: &'static str, label: impl Into<SharedString>) -> Button {
-    Button::new(id).label(label).small().rounded(px(13.))
-}
-
-fn row() -> gpui::Div {
-    h_flex().flex_none().gap_2().px_3().py_1p5()
-}
-
-fn hint(cx: &App, text: impl Into<SharedString>) -> gpui::Div {
-    div()
-        .text_color(cx.theme().muted_foreground)
-        .text_size(px(12.))
-        .child(text.into())
-}
+use crate::components::{button as btn, hint, toolbar_row as row};
 
 pub struct TableView {
     spec: TableSpec,
@@ -63,7 +51,7 @@ pub struct TableView {
     filter: Entity<InputState>,
     filter_completions: Entity<ListState<FilterCompletions>>,
     offset: u64,
-    cursors: BTreeMap<u64, Arc<PageCursor>>,
+    cursors: cursors::Cursors,
     busy: Option<&'static str>,
     error: String,
     metadata: Option<TableMetadata>,
@@ -112,7 +100,7 @@ impl TableView {
             filter,
             filter_completions,
             offset: 0,
-            cursors: BTreeMap::new(),
+            cursors: Default::default(),
             busy: None,
             error: String::new(),
             metadata: None,
@@ -182,7 +170,7 @@ impl TableView {
         if let Some(grid) = &self.grid {
             grid.update(cx, |grid, cx| grid.set_disabled(self.locked(), cx));
         }
-        cx.emit(Event::Changed);
+        cx.emit(Event::ActivityChanged);
         cx.notify();
     }
 
@@ -237,7 +225,7 @@ impl TableView {
         let cursor = if reset {
             None
         } else {
-            self.cursors.get(&offset).cloned()
+            self.cursors.get(offset)
         };
         self.inspection = None;
         self.run(
@@ -265,14 +253,7 @@ impl TableView {
                 if reset {
                     this.cursors.clear();
                 }
-                this.cursors.retain(|&position, _| position <= offset);
-                if let Some(cursor) = cursor {
-                    this.cursors
-                        .insert(offset + spec.page_size as u64, Arc::new(cursor));
-                    if this.cursors.len() > 32 {
-                        this.cursors.pop_first();
-                    }
-                }
+                this.cursors.advance(offset, spec.page_size, cursor);
                 this.offset = offset;
                 this.spec = spec;
                 this.selected.clear();
@@ -382,7 +363,7 @@ impl TableView {
             })
             .collect::<Option<Vec<_>>>();
         if let Some(equality_filters) = filters {
-            cx.emit(Event::Related(TableSpec {
+            cx.emit(Event::OpenTable(TableSpec {
                 database: fk.referenced_database.clone(),
                 table: fk.referenced_table.clone(),
                 equality_filters,

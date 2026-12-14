@@ -174,6 +174,12 @@ fn workspace_opens_and_creates_independent_consoles(cx: &mut TestAppContext) {
             workspace.read(cx).tabs[0].id(),
             workspace.read(cx).tabs[1].id()
         );
+        workspace.update(cx, |workspace, cx| {
+            let first = workspace.tabs[0].id().to_owned();
+            workspace.handle(Event::CloseActiveTab, window, cx);
+            assert_eq!(workspace.tabs.len(), 1);
+            assert_eq!(workspace.active, first);
+        });
     })
     .unwrap();
 }
@@ -289,19 +295,16 @@ fn bulk_close_uses_the_context_tab_as_the_boundary(cx: &mut TestAppContext) {
     }
 }
 
-#[gpui_kit::test]
-#[ignore = "requires disposable MYSQL_TEST_URL"]
-async fn transaction_bar_controls_the_shared_transaction(cx: &mut TestAppContext) {
-    use gpui_kit::test::TestAppContextExt;
+fn test_connection() -> Connection {
     use harbor_core::{
         connection::{ConnectionInfo, DatabaseEngine},
         session::DatabaseSession,
     };
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
     let opts = mysql::Opts::from_url(&std::env::var("MYSQL_TEST_URL").unwrap()).unwrap();
     let database = opts.get_db_name().map(str::to_owned);
     let session = Arc::new(DatabaseSession::from_options(opts.clone()).unwrap());
-    let connection = Connection {
+    Connection {
         profile_id: "test".into(),
         info: Arc::new(ConnectionInfo {
             profile_name: "Test".into(),
@@ -312,8 +315,17 @@ async fn transaction_bar_controls_the_shared_transaction(cx: &mut TestAppContext
             selected_database: database.clone(),
         }),
         database,
-        session: session.clone(),
-    };
+        session,
+    }
+}
+
+#[gpui_kit::test]
+#[ignore = "requires disposable MYSQL_TEST_URL"]
+async fn transaction_bar_controls_the_shared_transaction(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestAppContextExt;
+    use std::time::Duration;
+    let connection = test_connection();
+    let session = connection.session.clone();
     cx.update(crate::init);
     let mut workspace = None;
     let handle = cx.add_window(|w, cx| {
@@ -405,5 +417,134 @@ async fn transaction_bar_controls_the_shared_transaction(cx: &mut TestAppContext
         })
         .await;
         assert_eq!(session.transaction().active, Some(active));
+    }
+}
+
+#[gpui_kit::test]
+fn unclaimed_table_drafts_survive_closing_offline_until_recovery_is_disabled(
+    cx: &mut TestAppContext,
+) {
+    cx.update(crate::init);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let draft = serde_json::from_value(serde_json::json!({
+        "profile":"original", "target":"test-endpoint",
+        "request":{"database":"app","table":"users","primaryKeyColumns":["id"],
+            "changes":[{"keys":[{"type":"int","value":"1"}],"version":"v1","delete":false,
+                "updates":[{"column":"name","value":"private draft"}]}]}
+    }))
+    .unwrap();
+    cx.add_window(|window, cx| {
+        let workspace = cx.new(|cx| Workspace::new(false, window, cx));
+        workspace.update(cx, |this, cx| {
+            this.recover_rows = true;
+            this.waiting_drafts.insert("old-tab".into(), draft);
+            this.snapshot(true, cx).write(&path).unwrap();
+            assert_eq!(Session::load(&path).unwrap().staged.len(), 1);
+            this.recover_rows = false;
+            this.snapshot(false, cx).write(&path).unwrap();
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("private draft")
+            );
+        });
+        Root::new(workspace, window, cx)
+    });
+}
+
+#[gpui_kit::test]
+async fn table_recovery_requires_separate_consent(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestAppContextExt;
+    use std::time::Duration;
+
+    cx.update(crate::init);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let mut workspace = None;
+    let handle = cx.add_window(|w, cx| {
+        let view = cx.new(|cx| Workspace::new(false, w, cx));
+        workspace = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let workspace = workspace.unwrap();
+    for (answer, expected) in [("Cancel", false), ("Enable recovery", true)] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.close_all_dialogs(cx);
+            workspace.update(cx, |this, cx| {
+                this.session_path = Some(path.clone());
+                this.request_row_recovery(w, cx);
+                assert!(this.prompting);
+                assert!(!this.recover_rows);
+            });
+        })
+        .unwrap();
+        cx.simulate_prompt_answer(answer);
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            let view = workspace.read(cx);
+            !view.prompting && !view.saves.pending()
+        })
+        .await;
+        cx.update(|cx| assert_eq!(workspace.read(cx).recover_rows, expected));
+    }
+    let state = Session::load(&path).unwrap();
+    assert!(state.recover_rows);
+    assert!(!state.recover);
+}
+
+#[gpui_kit::test]
+#[ignore = "requires disposable MYSQL_TEST_URL"]
+async fn saved_draft_waits_for_its_profile_and_follows_the_table_across_tab_ids(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestAppContextExt;
+    use std::time::Duration;
+
+    let connection = test_connection();
+    let mut other = connection.clone();
+    other.profile_id = "other-profile".into();
+    let spec = TableSpec {
+        database: "information_schema".into(),
+        table: "TABLES".into(),
+        ..Default::default()
+    };
+    let draft = serde_json::from_value(serde_json::json!({
+        "profile":connection.profile_id, "target":connection.session.recovery_target(),
+        "request":{"database":spec.database,"table":spec.table,"primaryKeyColumns":["id"],
+            "changes":[{"keys":[{"type":"int","value":"1"}],"version":"v1","delete":true,"updates":[]}]}
+    })).unwrap();
+    cx.update(crate::init);
+    let mut workspace = None;
+    let handle = cx.add_window(|w, cx| {
+        let view = cx.new(|cx| Workspace::new(false, w, cx));
+        workspace = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.update(|cx| {
+        workspace.update(cx, |this, _| {
+            this.recover_rows = true;
+            this.waiting_drafts.insert("old-tab".into(), draft);
+        })
+    });
+    for (conn, matched) in [(other, false), (connection, true)] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.close_all_dialogs(cx);
+            workspace.update(cx, |this, cx| {
+                this.handle(Event::Connected(conn), w, cx);
+                this.open_table(spec.clone(), None, w, cx);
+                assert_eq!(this.waiting_drafts.is_empty(), matched);
+                assert_eq!(this.activity(cx).table_dirty(), matched);
+                assert_eq!(this.snapshot(false, cx).staged.len(), 1);
+                assert_eq!(this.snapshot(true, cx).staged.is_empty(), matched);
+            });
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            !workspace.read(cx).busy(cx)
+        })
+        .await;
     }
 }

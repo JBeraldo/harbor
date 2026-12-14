@@ -212,6 +212,7 @@ fn watch(running: Arc<Running>, kill: impl Fn(u32) -> Result<(), String>) {
             return;
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
+            running.cancelled.store(true, Ordering::Relaxed);
             progress.reason.get_or_insert(StopReason::Timeout);
         }
         if progress.reason.is_some() {
@@ -290,6 +291,7 @@ mod tests {
             .unwrap();
         job.attach(7).unwrap();
         assert_eq!(receive.recv_timeout(Duration::from_secs(1)).unwrap(), 7);
+        assert!(job.cancellation().load(Ordering::Relaxed));
         assert!(matches!(job.finish(), Err(DatabaseError::Timeout)));
     }
 

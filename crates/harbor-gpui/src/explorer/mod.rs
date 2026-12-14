@@ -1,6 +1,7 @@
 use gpui_kit::component::ActiveTheme;
 mod actions;
 mod alter;
+mod cache;
 mod diagram;
 mod manager;
 mod mermaid;
@@ -30,15 +31,9 @@ use std::{
 
 #[derive(Default)]
 struct Catalog {
-    tables: Vec<String>,
-    views: Vec<String>,
-    columns: std::collections::BTreeMap<String, Vec<(String, String)>>,
-    triggers: std::collections::BTreeMap<String, Vec<String>>,
-    indexes: std::collections::BTreeMap<String, Vec<String>>,
-    constraints: std::collections::BTreeMap<String, Vec<(String, String)>>,
-    functions: Vec<String>,
-    procedures: Vec<String>,
-    events: Vec<String>,
+    bytes: usize,
+    last_used: Option<std::time::Instant>,
+    objects: harbor_core::session::ExplorerCatalog,
     expanded_objects: HashSet<&'static str>,
     expanded_tables: HashSet<String>,
     expanded_table_groups: HashSet<(String, &'static str)>,
@@ -143,8 +138,9 @@ impl Explorer {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search databases, tables and views")
         });
-        cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+        cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                this.trim_catalogs(cx);
                 cx.notify()
             }
         })
@@ -255,7 +251,7 @@ impl Explorer {
         let manager = cx.new(|cx| manager::Manager::new(store, owner, window, cx));
         window.open_dialog(cx, move |dialog, _, cx| {
             let handle = manager.clone();
-            crate::appearance::dialog_surface(dialog, cx)
+            crate::components::dialog_surface(dialog, cx)
                 .title("Connection Manager")
                 .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .width(px(870.))
@@ -305,6 +301,7 @@ impl Explorer {
                 self.catalogs.entry(db.clone()).or_default().expanded = true;
                 self.load(db, false, cx);
             }
+            self.trim_catalogs(cx);
             cx.notify();
         }
     }
@@ -329,7 +326,7 @@ impl Explorer {
         if select {
             catalog.expanded = true;
             self.selecting = true;
-            cx.emit(Event::Changed);
+            cx.emit(Event::ActivityChanged);
         }
         cx.notify();
         let session = conn.session.clone();
@@ -340,7 +337,11 @@ impl Explorer {
                 Ok(())
             };
             let result = if selection.is_ok() {
-                Some(session.explorer_catalog(&db))
+                Some(
+                    session
+                        .explorer_catalog(&db)
+                        .map(|objects| (objects.retained_bytes(), objects)),
+                )
             } else {
                 None
             };
@@ -351,7 +352,7 @@ impl Explorer {
             let _ = this.update(cx, |this, cx| {
                 if select {
                     this.selecting = false;
-                    cx.emit(Event::Changed);
+                    cx.emit(Event::ActivityChanged);
                 }
                 let Some(conn) = this.connection.as_mut() else {
                     return;
@@ -362,7 +363,6 @@ impl Explorer {
                 let catalog = this.catalogs.entry(db.clone()).or_default();
                 catalog.loading = false;
                 if let Err(e) = selection {
-                    cx.emit(Event::DatabaseFailed);
                     cx.emit(Event::Message(e.to_string()));
                     cx.notify();
                     return;
@@ -374,25 +374,20 @@ impl Explorer {
                 }
                 let Some(result) = result else { return };
                 match result {
-                    Ok(objects) => {
-                        catalog.tables = objects.tables;
-                        catalog.views = objects.views;
-                        catalog.columns = objects.columns;
-                        catalog.triggers = objects.triggers;
-                        catalog.indexes = objects.indexes;
-                        catalog.constraints = objects.constraints;
-                        catalog.functions = objects.functions;
-                        catalog.procedures = objects.procedures;
-                        catalog.events = objects.events;
+                    Ok((bytes, objects)) => {
+                        catalog.bytes = bytes;
+                        catalog.last_used = Some(std::time::Instant::now());
+                        catalog.objects = objects;
                         catalog.error = None;
                     }
                     Err(e) => {
-                        if catalog.tables.is_empty() {
+                        if catalog.objects.tables.is_empty() {
                             catalog.error = Some(e.to_string());
                         }
                         cx.emit(Event::Message(e.to_string()));
                     }
                 }
+                this.trim_catalogs(cx);
                 cx.notify();
             });
         })
@@ -402,10 +397,12 @@ impl Explorer {
     fn toggle(&mut self, db: &str, cx: &mut Context<Self>) {
         if let Some(catalog) = self.catalogs.get_mut(db) {
             catalog.expanded = !catalog.expanded;
+            catalog.last_used = Some(std::time::Instant::now());
         } else if !self.selecting {
             self.catalogs.entry(db.into()).or_default().expanded = true;
             self.load(db.into(), false, cx);
         }
+        self.trim_catalogs(cx);
         cx.notify();
     }
 
@@ -419,6 +416,7 @@ impl Explorer {
             self.hidden.insert(db);
         }
         let path = visibility_path(&conn.profile_id);
+        self.trim_catalogs(cx);
         let save = || -> std::io::Result<()> {
             let file = tempfile::NamedTempFile::new_in(config_dir())?;
             serde_json::to_writer(&file, &self.hidden)?;
@@ -454,11 +452,12 @@ impl Explorer {
             return;
         }
         self.selected = Some((database.clone(), table.clone()));
-        cx.emit(Event::OpenTable {
+        cx.emit(Event::OpenTable(crate::TableSpec {
             database,
             table,
             ddl,
-        });
+            ..Default::default()
+        }));
         cx.notify();
     }
 }
@@ -486,14 +485,7 @@ fn panel_menu(menu: PopupMenu, owner: &WeakEntity<Explorer>) -> PopupMenu {
     }))
 }
 
-fn tool(id: &'static str, label: &'static str, icon: gpui_kit::assets::IconName) -> Button {
-    Button::new(id)
-        .small()
-        .ghost()
-        .icon(gpui_kit::component::Icon::new(icon))
-        .tooltip(label)
-        .accessibility_label(label)
-}
+use crate::components::small_icon as tool;
 
 fn row(cx: &App, id: impl Into<ElementId>, depth: f32) -> Stateful<Div> {
     h_flex()
@@ -612,21 +604,25 @@ impl Explorer {
         let mut group = v_flex().w_full().child(base);
         if expanded {
             let columns = catalog
+                .objects
                 .columns
                 .get(name)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let triggers = catalog
+                .objects
                 .triggers
                 .get(name)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let indexes = catalog
+                .objects
                 .indexes
                 .get(name)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let constraints = catalog
+                .objects
                 .constraints
                 .get(name)
                 .map(Vec::as_slice)
@@ -936,7 +932,7 @@ impl Explorer {
             row(cx, SharedString::from(format!("folder:{db}")), 2.)
                 .child(chevron(opened))
                 .child(icon(IconName::Folder).text_color(cx.theme().link))
-                .child(format!("Tables  {}", catalog.tables.len()))
+                .child(format!("Tables  {}", catalog.objects.tables.len()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(node) = this.catalogs.get_mut(&folder) {
                         node.collapsed_folder = !node.collapsed_folder;
@@ -947,6 +943,7 @@ impl Explorer {
         let all = filter.is_empty() || db.to_lowercase().contains(filter);
         let limit = 200 + catalog.extra;
         let tables = catalog
+            .objects
             .tables
             .iter()
             .filter(|t| all || t.to_lowercase().contains(filter))
@@ -979,13 +976,20 @@ impl Explorer {
         let views_opened = !catalog.collapsed_views || !filter.is_empty();
         let folder = db.to_owned();
         let views = catalog
+            .objects
             .views
             .iter()
             .filter(|name| all || name.to_lowercase().contains(filter))
             .take(limit + 1)
             .collect::<Vec<_>>();
         let more_views = db.to_owned();
-        let triggers: Vec<String> = catalog.triggers.values().flatten().cloned().collect();
+        let triggers: Vec<String> = catalog
+            .objects
+            .triggers
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
         let view_owner = cx.weak_entity();
         let view_db = db.to_owned();
         group
@@ -993,7 +997,7 @@ impl Explorer {
                 row(cx, SharedString::from(format!("views:{db}")), 2.)
                     .child(chevron(views_opened))
                     .child(icon(IconName::Folder).text_color(cx.theme().link))
-                    .child(format!("Views  {}", catalog.views.len()))
+                    .child(format!("Views  {}", catalog.objects.views.len()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(node) = this.catalogs.get_mut(&folder) {
                             node.collapsed_views = !node.collapsed_views;
@@ -1040,16 +1044,23 @@ impl Explorer {
                 )
             })
             .child(self.object_group(db, "Triggers", "TRIGGER", &triggers, filter, cx))
-            .child(self.object_group(db, "Functions", "FUNCTION", &catalog.functions, filter, cx))
+            .child(self.object_group(
+                db,
+                "Functions",
+                "FUNCTION",
+                &catalog.objects.functions,
+                filter,
+                cx,
+            ))
             .child(self.object_group(
                 db,
                 "Procedures",
                 "PROCEDURE",
-                &catalog.procedures,
+                &catalog.objects.procedures,
                 filter,
                 cx,
             ))
-            .child(self.object_group(db, "Events", "EVENT", &catalog.events, filter, cx))
+            .child(self.object_group(db, "Events", "EVENT", &catalog.objects.events, filter, cx))
     }
 
     fn object_group(
@@ -1234,13 +1245,14 @@ impl Explorer {
                 filter.is_empty()
                     || db.to_lowercase().contains(&filter)
                     || self.catalogs.get(*db).is_some_and(|c| {
-                        c.tables
+                        c.objects
+                            .tables
                             .iter()
-                            .chain(&c.views)
-                            .chain(&c.functions)
-                            .chain(&c.procedures)
-                            .chain(&c.events)
-                            .chain(c.triggers.values().flatten())
+                            .chain(&c.objects.views)
+                            .chain(&c.objects.functions)
+                            .chain(&c.objects.procedures)
+                            .chain(&c.objects.events)
+                            .chain(c.objects.triggers.values().flatten())
                             .any(|t| t.to_lowercase().contains(&filter))
                     })
             })
@@ -1289,7 +1301,7 @@ impl Render for Explorer {
                     .flex_none()
                     .gap_1()
                     .pr_1()
-                    .child(crate::appearance::section("Databases", cx))
+                    .child(crate::components::section("Databases", cx))
                     .child(div().flex_1())
                     .when(self.connection.as_ref().is_some(), |bar| {
                         bar.child(
@@ -1328,7 +1340,7 @@ impl Render for Explorer {
                     )
                     .child(self.tree(connection, cx)),
                 None => root.child(
-                    crate::appearance::sidebar_item(
+                    crate::components::sidebar_item(
                         "open-connections",
                         "Add connection",
                         IconName::DatabasePlus,

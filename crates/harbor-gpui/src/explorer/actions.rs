@@ -1,5 +1,4 @@
 use super::*;
-use gpui_kit::PromptLevel;
 
 #[derive(Clone)]
 pub(super) enum Object {
@@ -125,21 +124,15 @@ impl Explorer {
             return;
         };
         self.selecting = true;
-        cx.emit(Event::Changed);
+        cx.emit(Event::ActivityChanged);
         let title = "Execute this statement?";
         let detail =
             format!("{sql}\n\nThis cannot be undone and may commit the current transaction.");
         let dropped_database =
             matches!(&object, Object::Database(_)) && sql.starts_with("DROP DATABASE ");
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            title,
-            Some(&detail),
-            &["Cancel", "Execute"],
-            cx,
-        );
+        let answer = crate::components::confirm(window, title, Some(&detail), "Execute", cx);
         cx.spawn_in(window, async move |owner, cx| {
-            let confirmed = matches!(answer.await, Ok(1));
+            let confirmed = answer.await;
             let _ = owner.update_in(cx, |this, _, cx| {
                 if !confirmed
                     || this
@@ -148,7 +141,7 @@ impl Explorer {
                         .is_none_or(|current| !Arc::ptr_eq(&current.session, &connection.session))
                 {
                     this.selecting = false;
-                    cx.emit(Event::Changed);
+                    cx.emit(Event::ActivityChanged);
                     return;
                 }
                 let job = match connection
@@ -158,7 +151,7 @@ impl Explorer {
                     Ok(job) => job,
                     Err(error) => {
                         this.selecting = false;
-                        cx.emit(Event::Changed);
+                        cx.emit(Event::ActivityChanged);
                         cx.emit(Event::Message(error.to_string()));
                         return;
                     }
@@ -168,7 +161,7 @@ impl Explorer {
                     let result = task.await;
                     let _ = owner.update(cx, |this, cx| {
                         this.selecting = false;
-                        cx.emit(Event::Changed);
+                        cx.emit(Event::ActivityChanged);
                         if this.connection.as_ref().is_none_or(|current| {
                             !Arc::ptr_eq(&current.session, &connection.session)
                         }) {

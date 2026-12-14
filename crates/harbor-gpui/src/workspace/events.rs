@@ -1,9 +1,55 @@
 use super::*;
 
+/// Messages shared by workspace children. Only draft mutations request a
+/// recovery write. Activity changes refresh interaction locks independently.
+#[derive(Clone)]
+pub(crate) enum Event {
+    ActivityChanged,
+    RowDraftChanged,
+    Connected(Connection),
+    Disconnected,
+    Manage,
+    RequestDisconnect,
+    Database(Option<String>),
+    SelectDatabase(String),
+    BackupDatabase(String),
+    DatabaseUnknown,
+    OpenTable(TableSpec),
+    NewConsole(String),
+    OpenSql,
+    SaveConsole { save_as: bool },
+    CloseActiveTab,
+    CloseWindow,
+    OpenSettings,
+    OpenLibrary(crate::console::Panel),
+    RenameConsole,
+    DockRight(bool),
+    HideExplorer,
+    OutputLayout(bool, f32),
+    Message(String),
+}
+
 impl Workspace {
+    pub(super) fn listen<T: EventEmitter<Event> + 'static>(
+        entity: &Entity<T>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(entity, window, |this, _, event: &Event, window, cx| {
+            this.handle(event.clone(), window, cx);
+        })
+        .detach();
+    }
+
     pub(super) fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::Changed => {
+            Event::ActivityChanged => {
+                self.sync_controls(cx);
+                if self.saves.closing() {
+                    self.schedule_save(cx);
+                }
+            }
+            Event::RowDraftChanged => {
                 if self.recover_rows || self.saves.closing() {
                     self.schedule_save(cx);
                 }
@@ -15,45 +61,7 @@ impl Workspace {
                     e.manage(window, cx);
                 });
             }
-            Event::RequestDisconnect => {
-                let policy = self.policy(cx);
-                if let Some(reason) = policy.reason {
-                    self.status = reason.into();
-                } else if policy.switch == Decision::Confirm {
-                    if self.prompting {
-                        return;
-                    }
-                    self.prompting = true;
-                    let session = self.connection.as_ref().map(|c| c.session.clone());
-                    let answer = window.prompt(
-                        PromptLevel::Warning,
-                        "Disconnect with unknown transaction state?",
-                        Some("Disconnecting may roll back uncommitted changes."),
-                        &["Cancel", "Disconnect"],
-                        cx,
-                    );
-                    cx.spawn_in(window, async move |view, cx| {
-                        let confirmed = matches!(answer.await, Ok(1));
-                        let _ = view.update_in(cx, |this, _, cx| {
-                            this.prompting = false;
-                            let same_session =
-                                session.as_ref().zip(this.connection.as_ref()).is_some_and(
-                                    |(old, current)| std::sync::Arc::ptr_eq(old, &current.session),
-                                );
-                            if confirmed
-                                && same_session
-                                && this.policy(cx).switch != Decision::Block
-                            {
-                                this.explorer.update(cx, |e, cx| e.disconnect(cx));
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                } else {
-                    self.explorer.update(cx, |e, cx| e.disconnect(cx));
-                }
-            }
+            Event::RequestDisconnect => self.request_disconnect(window, cx),
             Event::Connected(conn) => self.change_connection(Some(conn), window, cx),
             Event::Disconnected => self.change_connection(None, window, cx),
             Event::BackupDatabase(db) => {
@@ -67,44 +75,17 @@ impl Workspace {
                     self.status = "Finish the current operation before changing databases.".into();
                 }
             }
-            Event::DatabaseFailed => {}
-            Event::DatabaseUnknown => {
-                self.known = false;
-                if let Some(conn) = &mut self.connection {
-                    conn.database = None;
-                }
-                self.explorer.update(cx, |e, cx| e.set_database(None, cx));
-                self.update_consoles(window, cx);
-            }
-            Event::Database(db) => {
-                self.known = true;
-                if let Some(connection) = &mut self.connection {
-                    connection.database = db.clone();
-                }
-                self.explorer
-                    .update(cx, |e, cx| e.set_database(db.clone(), cx));
-                self.update_consoles(window, cx);
-            }
-            Event::NewWindow => open_workspace(false, cx),
+            Event::DatabaseUnknown => self.update_database(None, false, window, cx),
+            Event::Database(db) => self.update_database(db, true, window, cx),
             Event::NewConsole(sql) => self.new_console(sql, None, window, cx),
-            Event::SaveConsoleAs => self.save_file(true, window, cx),
+            Event::OpenSql => self.open_file(window, cx),
+            Event::SaveConsole { save_as } => self.save_file(save_as, window, cx),
+            Event::CloseActiveTab => self.request_close(Some(self.active.clone()), window, cx),
+            Event::CloseWindow => self.request_close(None, window, cx),
+            Event::OpenSettings => crate::settings::open(window, cx),
+            Event::OpenLibrary(panel) => self.open_library(panel, window, cx),
             Event::RenameConsole => self.rename(window, cx),
-            Event::OpenTable {
-                database,
-                table,
-                ddl,
-            } => self.open_table(
-                TableSpec {
-                    database,
-                    table,
-                    ddl,
-                    ..Default::default()
-                },
-                None,
-                window,
-                cx,
-            ),
-            Event::Related(spec) => self.open_table(spec, None, window, cx),
+            Event::OpenTable(spec) => self.open_table(spec, None, window, cx),
             Event::DockRight(right) => {
                 self.layout.right = right;
                 for tab in &self.tabs {
@@ -132,30 +113,92 @@ impl Workspace {
                 self.status = message;
             }
         }
-        let locked = self.database_busy || self.tabs.iter().any(|t| t.busy(cx)) || self.editing(cx);
-        let connect_allowed = self.policy(cx).switch != Decision::Block;
+        cx.notify();
+    }
+
+    fn request_disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let policy = self.policy(cx);
+        if let Some(reason) = policy.reason {
+            self.status = reason.into();
+        } else if policy.switch == Decision::Confirm {
+            if self.prompting {
+                return;
+            }
+            self.prompting = true;
+            let session = self.connection.as_ref().map(|c| c.session.clone());
+            let answer = crate::components::confirm(
+                window,
+                "Disconnect with unknown transaction state?",
+                Some("Disconnecting may roll back uncommitted changes."),
+                "Disconnect",
+                cx,
+            );
+            cx.spawn_in(window, async move |view, cx| {
+                let confirmed = answer.await;
+                let _ = view.update_in(cx, |this, _, cx| {
+                    this.prompting = false;
+                    let same_session = session.as_ref().zip(this.connection.as_ref()).is_some_and(
+                        |(old, current)| std::sync::Arc::ptr_eq(old, &current.session),
+                    );
+                    if confirmed && same_session && this.policy(cx).switch != Decision::Block {
+                        this.explorer.update(cx, |e, cx| e.disconnect(cx));
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.explorer.update(cx, |e, cx| e.disconnect(cx));
+        }
+    }
+
+    fn open_library(
+        &mut self,
+        target: crate::console::Panel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.active_tab(), Some(Tab::Sql { .. })) {
+            self.new_console(String::new(), None, window, cx);
+        }
+        if let Some(Tab::Sql { view, .. }) = self.active_tab() {
+            view.update(cx, |console, cx| console.toggle_panel(target, window, cx));
+        }
+    }
+
+    fn update_database(
+        &mut self,
+        database: Option<String>,
+        known: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.known = known;
+        if let Some(connection) = &mut self.connection {
+            connection.database = database.clone();
+        }
+        self.explorer
+            .update(cx, |e, cx| e.set_database(database, cx));
+        self.update_consoles(window, cx);
+    }
+
+    pub(super) fn sync_controls(&self, cx: &mut Context<Self>) {
+        let activity = self.activity(cx);
+        let connect_allowed = self.policy_for(activity).switch != Decision::Block;
         self.explorer.update(cx, |e, cx| {
-            e.set_locked(locked, cx);
+            e.set_locked(activity.lock_explorer(), cx);
             e.set_connect_allowed(connect_allowed, cx);
         });
-        let explorer_busy = self.explorer.read(cx).busy();
-        let busy_ids: Vec<String> = self
-            .tabs
-            .iter()
-            .filter(|t| t.busy(cx))
-            .map(|t| t.id().to_owned())
-            .collect();
         for tab in &self.tabs {
-            if let Tab::Table { view, .. } = tab {
-                view.update(cx, |v, cx| v.set_session_busy(self.database_busy, cx));
-            }
-            if let Tab::Sql { doc, view } = tab {
-                let other_busy =
-                    self.database_busy || explorer_busy || busy_ids.iter().any(|id| id != &doc.id);
-                view.update(cx, |v, cx| v.set_locked(other_busy, cx));
+            match tab {
+                Tab::Table { view, .. } => {
+                    view.update(cx, |v, cx| v.set_session_busy(self.database_busy, cx))
+                }
+                Tab::Sql { view, .. } => view.update(cx, |v, cx| {
+                    v.set_locked(activity.lock_console(v.busy()), cx)
+                }),
             }
         }
-        cx.notify();
     }
 
     fn change_connection(
@@ -178,17 +221,10 @@ impl Workspace {
                 .pending
                 .as_ref()
                 .is_some_and(|state| state.profile_id == conn.profile_id)
-                && let Some(mut state) = self.pending.take()
+                && let Some(state) = self.pending.take()
             {
                 for (id, spec) in state.tables {
-                    self.open_table(spec, Some(id.clone()), window, cx);
-                    if self.recover_rows
-                        && let Some(draft) = state.staged.remove(&id)
-                        && let Some(Tab::Table { view, .. }) =
-                            self.tabs.iter().find(|t| t.id() == id)
-                    {
-                        view.update(cx, |table, cx| table.offer_recovery(draft, cx));
-                    }
+                    self.open_table(spec, Some(id), window, cx);
                 }
                 self.tabs.sort_by_key(|t| {
                     state
@@ -204,6 +240,7 @@ impl Workspace {
         } else {
             self.status = "Disconnected".into();
         }
+        self.sync_controls(cx);
     }
 
     fn update_consoles(&mut self, window: &mut Window, cx: &mut Context<Self>) {

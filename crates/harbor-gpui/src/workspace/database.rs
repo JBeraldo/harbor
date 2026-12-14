@@ -14,7 +14,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.database_busy = busy;
-        self.handle(Event::Message(message), window, cx);
+        self.status = message;
+        self.handle(Event::ActivityChanged, window, cx);
     }
 
     pub(super) fn transaction_action(
@@ -59,7 +60,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy(cx) || self.table_dirty(cx) || self.prompting {
+        let activity = self.activity(cx);
+        if activity.busy() || activity.table_dirty() || self.prompting {
             return;
         }
         let Some(conn) = self.connection.clone() else {
@@ -105,16 +107,16 @@ impl Workspace {
                         detail.push_str("\nTransaction state is unknown. An open transaction may conflict with the restore.");
                     }
                     let answer = this.update_in(cx, |_, w, cx| {
-                        w.prompt(
-                            PromptLevel::Warning,
+                        crate::components::confirm(
+                            w,
                             "Restore a trusted SQL dump?",
                             Some(&detail),
-                            &["Cancel", "Restore"],
+                            "Restore",
                             cx,
                         )
                     });
                     let Ok(answer) = answer else { return };
-                    matches!(answer.await, Ok(1))
+                    answer.await
                 } else {
                     true
                 };

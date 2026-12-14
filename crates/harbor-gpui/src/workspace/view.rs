@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(not(target_os = "macos"))]
-use crate::appearance::{section, sidebar_item};
-use crate::{appearance::glass, console::Panel};
+use crate::components::{section, sidebar_item};
+use crate::{components::glass, console::Panel};
 use gpui::{Decorations, TestSupportExt, WindowButton, WindowButtonLayout};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
@@ -20,18 +20,7 @@ use gpui_kit::{
     px,
 };
 
-fn tool(id: &'static str, label: impl Into<SharedString>) -> Button {
-    Button::new(id).small().ghost().label(label)
-}
-
-fn icon_button(id: &'static str, label: &'static str, name: IconName) -> Button {
-    Button::new(id)
-        .ghost()
-        .rounded(px(16.))
-        .icon(Icon::new(name).with_size(px(17.)))
-        .tooltip(label)
-        .accessibility_label(label)
-}
+use crate::components::{small_icon, text_action as tool, title_action as icon_button};
 
 #[derive(Clone)]
 struct DragTab {
@@ -51,31 +40,6 @@ impl Render for DragTab {
 }
 
 impl Workspace {
-    pub(super) fn select(&mut self, id: String, beside: bool, cx: &mut Context<Self>) {
-        if !self.may_switch(cx) {
-            return;
-        }
-        if beside {
-            if self.active != id
-                && matches!(self.active_tab(), Some(Tab::Table { .. }))
-                && self
-                    .tabs
-                    .iter()
-                    .any(|t| t.id() == id && matches!(t, Tab::Table { .. }))
-            {
-                self.beside = Some(id);
-            }
-        } else {
-            self.active = id;
-            self.beside = None;
-            self.renaming = None;
-            if let Some(Tab::Sql { view, .. }) = self.active_tab() {
-                view.update(cx, |console, cx| console.activate(self.layout.height, cx));
-            }
-        }
-        cx.notify();
-    }
-
     fn tab_strip(&self, cx: &Context<Self>) -> impl IntoElement {
         let can_split = matches!(self.active_tab(), Some(Tab::Table { .. }));
         let mut strip = h_flex()
@@ -125,7 +89,7 @@ impl Workspace {
                 .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                 .drag_over::<DragTab>(|style, _, _, cx| style.bg(cx.theme().list_hover))
                 .on_drop(cx.listener(move |this, drag: &DragTab, _, cx| {
-                    if drag.workspace != cx.entity_id() || this.editing(cx) {
+                    if drag.workspace != cx.entity_id() || this.activity(cx).editing {
                         return;
                     }
                     let Some(from) = this.tabs.iter().position(|tab| tab.id() == drag.id) else {
@@ -249,15 +213,11 @@ impl Workspace {
             .gap_2()
             .child(strip)
             .child(
-                Button::new("workspace-new-console")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(IconName::Plus))
-                    .tooltip("New SQL console")
-                    .accessibility_label("New SQL console")
-                    .on_click(
-                        cx.listener(|this, _, w, cx| this.new_console(String::new(), None, w, cx)),
-                    ),
+                small_icon("workspace-new-console", "New SQL console", IconName::Plus).on_click(
+                    cx.listener(|this, _, w, cx| {
+                        this.handle(Event::NewConsole(String::new()), w, cx)
+                    }),
+                ),
             )
             .when(self.beside.is_some(), |d| {
                 d.child(
@@ -277,9 +237,10 @@ impl Workspace {
         } else {
             state.label()
         };
-        let busy = self.busy(cx) || self.prompting;
+        let activity = self.activity(cx);
+        let busy = activity.busy() || self.prompting;
         let restore_disabled = busy
-            || self.table_dirty(cx)
+            || activity.table_dirty()
             || conn.database.is_none()
             || !self.known
             || policy.restore == Decision::Block;
@@ -390,7 +351,9 @@ impl Workspace {
                         let (label, target) = ("Query History", Panel::History);
                         let library = owner.clone();
                         menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                            let _ = library.update(cx, |this, cx| this.open_library(target, w, cx));
+                            let _ = library.update(cx, |this, cx| {
+                                this.handle(Event::OpenLibrary(target), w, cx)
+                            });
                         }));
                     }
                 }
@@ -399,12 +362,16 @@ impl Workspace {
                         .separator()
                         .item(PopupMenuItem::new("Save As…").disabled(busy).on_click(
                             move |_, w, cx| {
-                                let _ = save_as.update(cx, |this, cx| this.save_file(true, w, cx));
+                                let _ = save_as.update(cx, |this, cx| {
+                                    this.handle(Event::SaveConsole { save_as: true }, w, cx)
+                                });
                             },
                         ))
                         .item(
                             PopupMenuItem::new("Rename Console…").on_click(move |_, w, cx| {
-                                let _ = rename.update(cx, |this, cx| this.rename(w, cx));
+                                let _ = rename.update(cx, |this, cx| {
+                                    this.handle(Event::RenameConsole, w, cx)
+                                });
                             }),
                         );
                     if has_session {
@@ -418,30 +385,14 @@ impl Workspace {
                     }
                 }
                 if has_session {
-                    menu = menu.item(PopupMenuItem::new("Recover Staged Table Values Locally")
-                        .checked(recover_rows)
-                        .on_click(move |_, w, cx| {
-                            if recover_rows {
-                                let _ = rows.update(cx, |this,cx| this.toggle_rows(cx));
-                            } else {
-                                let answer = w.prompt(
-                                    gpui::PromptLevel::Warning,
-                                    "Save staged table values on this device?",
-                                    Some(concat!(
-                                        "Row keys and changes from regular table tabs will be stored ",
-                                        "unencrypted in the workspace file. Anyone with access to that file can read them."
-                                    )),
-                                    &["Cancel", "Enable recovery"],
-                                    cx,
-                                );
-                                let rows = rows.clone();
-                                cx.spawn(async move |cx| {
-                                    if matches!(answer.await,Ok(1)) {
-                                        let _ = rows.update(cx, |this,cx| {if !this.recover_rows {this.toggle_rows(cx)}});
-                                    }
-                                }).detach();
-                            }
-                        }));
+                    menu = menu.item(
+                        PopupMenuItem::new("Recover Staged Table Values Locally")
+                            .checked(recover_rows)
+                            .on_click(move |_, w, cx| {
+                                let _ =
+                                    rows.update(cx, |this, cx| this.request_row_recovery(w, cx));
+                            }),
+                    );
                 }
                 menu
             },
@@ -507,9 +458,11 @@ impl Workspace {
                     })
                 });
             match button {
-                WindowButton::Close => control_button.on_click(
-                    cx.listener(|this, _, window, cx| this.request_close(None, window, cx)),
-                ),
+                WindowButton::Close => {
+                    control_button.on_click(cx.listener(|this, _, window, cx| {
+                        this.handle(Event::CloseWindow, window, cx)
+                    }))
+                }
                 WindowButton::Minimize => {
                     control_button.on_click(|_, window, _| window.minimize_window())
                 }
@@ -605,16 +558,20 @@ impl Workspace {
                         group.child(
                             icon_button("open", "Open SQL file", IconName::FolderOpen)
                                 .disabled(self.file_busy)
-                                .on_click(cx.listener(|this, _, w, cx| this.open_file(w, cx))),
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| {
+                                        this.handle(Event::OpenSql, w, cx)
+                                    }),
+                                ),
                         )
                     })
                     .when(sql, |group| {
                         group.child(
                             icon_button("save", "Save SQL", IconName::Save)
                                 .disabled(self.file_busy)
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| this.save_file(false, w, cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.handle(Event::SaveConsole { save_as: false }, w, cx)
+                                })),
                         )
                     })
                     .child(actions),
@@ -651,26 +608,13 @@ impl Workspace {
                 .border_b_0()
                 .window_controls(!custom_linux_controls)
                 .on_close_window(move |_, window, cx| {
-                    let _ = owner.update(cx, |this, cx| this.request_close(None, window, cx));
+                    let _ =
+                        owner.update(cx, |this, cx| this.handle(Event::CloseWindow, window, cx));
                 })
                 .child(bar.children(right_controls.into_iter().map(control)))
                 .into_any_element()
         } else {
             bar.pl_4().flex_none().w_full().into_any_element()
-        }
-    }
-
-    pub(super) fn open_library(
-        &mut self,
-        target: Panel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !matches!(self.active_tab(), Some(Tab::Sql { .. })) {
-            self.new_console(String::new(), None, window, cx);
-        }
-        if let Some(Tab::Sql { view, .. }) = self.active_tab() {
-            view.update(cx, |console, cx| console.toggle_panel(target, window, cx));
         }
     }
 
@@ -686,13 +630,15 @@ impl Workspace {
             .child(section("Workspace", cx))
             .child(
                 sidebar_item("sidebar-new", "New console", IconName::SquarePen, cx).on_click(
-                    cx.listener(|this, _, w, cx| this.new_console(String::new(), None, w, cx)),
+                    cx.listener(|this, _, w, cx| {
+                        this.handle(Event::NewConsole(String::new()), w, cx)
+                    }),
                 ),
             )
             .child(
                 sidebar_item("sidebar-open", "Open SQL file", IconName::FolderOpen, cx)
                     .disabled(self.file_busy)
-                    .on_click(cx.listener(|this, _, w, cx| this.open_file(w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.handle(Event::OpenSql, w, cx))),
             )
             .children(
                 [("history", "Query history", IconName::Clock, Panel::History)]
@@ -701,7 +647,7 @@ impl Workspace {
                         sidebar_item(id, label, icon, cx)
                             .selected(panel == Some(target))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_library(target, window, cx);
+                                this.handle(Event::OpenLibrary(target), window, cx);
                             }))
                     }),
             )
@@ -727,13 +673,12 @@ impl Workspace {
                             .gap_2()
                             .child(tool("empty-new", "New SQL console").primary().on_click(
                                 cx.listener(|this, _, w, cx| {
-                                    this.new_console(String::new(), None, w, cx)
+                                    this.handle(Event::NewConsole(String::new()), w, cx)
                                 }),
                             ))
-                            .child(
-                                tool("empty-open", "Open SQL")
-                                    .on_click(cx.listener(|this, _, w, cx| this.open_file(w, cx))),
-                            ),
+                            .child(tool("empty-open", "Open SQL").on_click(
+                                cx.listener(|this, _, w, cx| this.handle(Event::OpenSql, w, cx)),
+                            )),
                     ),
             ),
         };
@@ -868,18 +813,28 @@ impl Render for Workspace {
             .text_size(px(13.))
             .bg(crate::appearance::backdrop(cx))
             .text_color(cx.theme().foreground)
-            .on_action(cx.listener(|this, _: &OpenSql, w, cx| this.open_file(w, cx)))
-            .on_action(cx.listener(|this, _: &SaveSql, w, cx| this.save_file(false, w, cx)))
-            .on_action(cx.listener(|this, _: &SaveAs, w, cx| this.save_file(true, w, cx)))
+            .on_action(cx.listener(|this, _: &OpenSql, w, cx| this.handle(Event::OpenSql, w, cx)))
+            .on_action(cx.listener(|this, _: &SaveSql, w, cx| {
+                this.handle(Event::SaveConsole { save_as: false }, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SaveAs, w, cx| {
+                this.handle(Event::SaveConsole { save_as: true }, w, cx)
+            }))
             .on_action(cx.listener(|this, _: &NewConsole, w, cx| {
-                this.new_console(String::new(), None, w, cx)
+                this.handle(Event::NewConsole(String::new()), w, cx)
             }))
-            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
-                this.request_close(Some(this.active.clone()), w, cx)
-            }))
-            .on_action(cx.listener(|this, _: &CloseWindow, w, cx| this.request_close(None, w, cx)))
+            .on_action(
+                cx.listener(|this, _: &CloseTab, w, cx| this.handle(Event::CloseActiveTab, w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &CloseWindow, w, cx| this.handle(Event::CloseWindow, w, cx)),
+            )
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| open_workspace(false, cx)))
-            .on_action(cx.listener(|_, _: &OpenSettings, w, cx| crate::settings::open(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, w, cx| {
+                    this.handle(Event::OpenSettings, w, cx)
+                }),
+            )
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if let Some((start, width)) = this.resize {
                     if ev.pressed_button != Some(MouseButton::Left) {
@@ -911,14 +866,11 @@ impl Render for Workspace {
                     .min_w_0()
                     .child({
                         let status = self.status.clone();
-                        div()
+                        crate::components::hint(cx, status.clone())
                             .id("workspace-status")
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(status.clone())
                             .tooltip(move |window, cx| {
                                 gpui_kit::component::tooltip::Tooltip::new(status.clone())
                                     .build(window, cx)

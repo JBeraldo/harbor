@@ -125,6 +125,7 @@ impl TableView {
                 )
             });
         }
+        cx.emit(Event::RowDraftChanged);
         self.changed(cx);
     }
 

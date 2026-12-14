@@ -33,7 +33,17 @@ impl Query {
                     "query_result",
                     file.as_file_mut(),
                     safe,
-                    |_| Ok(()),
+                    |_| {
+                        if self
+                            .job
+                            .cancellation()
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            Err("Query export interrupted".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
                 )
                 .map_err(DatabaseError::from)
             });
@@ -71,12 +81,12 @@ impl Query {
             );
         }
         let mut live = self.session.lock()?;
-        self.job.attach(live.conn.connection_id())?;
         if command.is_some_and(|cmd| !cmd.allowed(self.session.policy())) {
             return Err(DatabaseError::Transaction(
                 "Transaction command unavailable in the current session state.",
             ));
         }
+        self.job.attach(live.conn.connection_id())?;
         let start = std::time::Instant::now();
         let mut batch = database::run_with_budget(&mut live.conn, sql, self.budget.bytes());
         self.session.observe_error(batch.error.as_ref());

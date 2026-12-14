@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 
 mod appearance;
 mod background;
+mod components;
 mod console;
 mod explorer;
 mod grid;
@@ -16,7 +17,7 @@ use gpui_kit::{
 use harbor_core::{connection::ConnectionInfo, database::EqualityFilter, session::DatabaseSession};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
-use workspace::Workspace;
+use workspace::{Event, Workspace};
 
 #[derive(Clone)]
 pub struct Connection {
@@ -54,34 +55,6 @@ impl Default for TableSpec {
             equality_filters: Vec::new(),
         }
     }
-}
-
-#[derive(Clone)]
-pub enum Event {
-    Changed,
-    Connected(Connection),
-    Disconnected,
-    Manage,
-    RequestDisconnect,
-    Database(Option<String>),
-    SelectDatabase(String),
-    BackupDatabase(String),
-    DatabaseUnknown,
-    DatabaseFailed,
-    OpenTable {
-        database: String,
-        table: String,
-        ddl: bool,
-    },
-    Related(TableSpec),
-    NewWindow,
-    NewConsole(String),
-    SaveConsoleAs,
-    RenameConsole,
-    DockRight(bool),
-    HideExplorer,
-    OutputLayout(bool, f32),
-    Message(String),
 }
 
 pub fn config_dir() -> PathBuf {

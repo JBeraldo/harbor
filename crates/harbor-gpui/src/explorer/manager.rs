@@ -427,15 +427,15 @@ impl Manager {
             return;
         }
         self.busy = true;
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
+        let answer = crate::components::confirm(
+            window,
             "Switch connections with unknown transaction state?",
             Some("Switching may roll back uncommitted changes."),
-            &["Cancel", "Switch"],
+            "Switch",
             cx,
         );
         cx.spawn_in(window, async move |view, cx| {
-            let confirmed = matches!(answer.await, Ok(1));
+            let confirmed = answer.await;
             let _ = view.update_in(cx, |this, w, cx| {
                 this.busy = false;
                 cx.notify();
@@ -746,7 +746,7 @@ impl Render for Manager {
             .gap_2()
             .rounded(px(8.))
             .bg(cx.theme().sidebar)
-            .child(crate::appearance::section("Saved connections", cx))
+            .child(crate::components::section("Saved connections", cx))
             .child(
                 v_flex()
                     .id("profile-list")

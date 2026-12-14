@@ -65,7 +65,7 @@ impl Console {
             previous.previous = true;
         }
         cx.emit(Event::Message("Running query…".into()));
-        cx.emit(Event::Changed);
+        cx.emit(Event::ActivityChanged);
         cx.notify();
         let store = self.history_store.clone();
         crate::background::run(
@@ -88,7 +88,7 @@ impl Console {
                     Err(e) => this.warning = Some(format!("Could not record history: {e}")),
                 }
                 this.finished(response, duration, window, cx);
-                cx.emit(Event::Changed);
+                cx.emit(Event::ActivityChanged);
                 cx.notify();
             },
         );
@@ -257,7 +257,7 @@ impl Console {
         }
         let safe = self.spreadsheet_safe;
         self.exporting = true;
-        cx.emit(Event::Changed);
+        cx.emit(Event::ActivityChanged);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let file = rfd::AsyncFileDialog::new()
@@ -268,7 +268,7 @@ impl Console {
             let id = Uuid::new_v4().to_string();
             let job = this.update(cx, |this, cx| {
                 this.exporting = false;
-                cx.emit(Event::Changed);
+                cx.emit(Event::ActivityChanged);
                 cx.notify();
                 let file = file?;
                 if !file
@@ -305,7 +305,7 @@ impl Console {
                     Ok(n) => cx.emit(Event::Message(format!("Exported {n} rows"))),
                     Err(e) => this.warn(e.to_string(), cx),
                 }
-                cx.emit(Event::Changed);
+                cx.emit(Event::ActivityChanged);
                 cx.notify();
             });
         })
@@ -325,7 +325,7 @@ impl Console {
             return self.warn("The full result is unavailable for export. It may exceed the 64 MiB temporary storage limit.",cx);
         };
         self.exporting = true;
-        cx.emit(Event::Changed);
+        cx.emit(Event::ActivityChanged);
         cx.notify();
         let safe = self.spreadsheet_safe;
         let dialog = rfd::AsyncFileDialog::new()
@@ -350,7 +350,7 @@ impl Console {
                     Some(Err(e)) => this.warn(format!("Export failed: {e}"), cx),
                     None => {}
                 }
-                cx.emit(Event::Changed);
+                cx.emit(Event::ActivityChanged);
                 cx.notify();
             });
         })

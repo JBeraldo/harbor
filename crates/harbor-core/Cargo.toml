@@ -25,3 +25,7 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 [[bench]]
 name = "runtime"
 harness = false
+
+[[bench]]
+name = "contention"
+harness = false

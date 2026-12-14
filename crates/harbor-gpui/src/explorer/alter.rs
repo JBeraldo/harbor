@@ -811,7 +811,7 @@ pub(super) fn open(
                     let _ = owner.update(cx, |explorer, cx| explorer.confirm_action(object, sql, window, cx));
                 }
             }));
-        crate::appearance::dialog_surface(dialog, cx).title("Modify").width(px(760.)).centered().overlay_closable(false).footer(footer).child(panel.clone())
+        crate::components::dialog_surface(dialog, cx).title("Modify").width(px(760.)).centered().overlay_closable(false).footer(footer).child(panel.clone())
     });
 }
 

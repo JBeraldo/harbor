@@ -22,3 +22,8 @@ tempfile = "3"
 [dev-dependencies]
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 gpui-kit = { version = "0.13", default-features = false, features = ["test-support"] }
+criterion = { version = "0.8", default-features = false }
+
+[[bench]]
+name = "grid"
+harness = false
