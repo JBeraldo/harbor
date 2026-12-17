@@ -1,5 +1,55 @@
 # Database runtime decisions
 
+## Driver boundary
+
+[DatabaseSession](../../crates/harbor-core/src/session.rs) coordinates the
+interactive lock, query deadlines, transaction policy, cache invalidation
+and recovery. It delegates database operations through
+[internal driver traits](../../crates/harbor-core/src/driver.rs). Dispatch
+happens at operation boundaries. Protocol row iteration stays in the adapter.
+
+- `Driver` owns the configuration, dialect rules, connection failure
+  classification and any isolated work. It supplies a stable recovery
+  identity without secrets.
+- `Connection` owns live state. Its interrupt callback must run independently
+  of the interactive lock and tolerate repeated calls until a query finishes.
+- `CatalogReader` receives a `Namespace` with separate optional database and
+  schema names. Both names participate in completion cache identity. A
+  driver can use the interactive connection for every catalog read.
+- `Tables` handles page reads, definitions and change previews.
+  `ImportConnection` keeps CSV writes separate from console transactions.
+  Optional operations return `DatabaseError::Unsupported` by default.
+
+[MySQL and MariaDB](../../crates/harbor-core/src/driver/mysql.rs) share the
+only production adapter. Existing profiles still select it. The adapter
+resolves credentials and chooses backup tools from the server family it
+detected at login. Callers use `session.transaction_sql(command)` and
+`session.database_file(db, path, restore)` so the UI does not select a
+dialect or executable.
+
+### Adding another backend
+
+The [contract tests](../../crates/harbor-core/src/driver/tests.rs) run
+without a server. They cover transaction syntax, preview budgets,
+schema-aware completions, cancellation and connection loss. They do not
+exercise a PostgreSQL or SQLite library.
+
+1. Extend saved profiles and the connection manager with a backend choice.
+   Preserve the existing default for older files. Dispatch before resolving
+   a password. For SQLite, store the file path separately from SQL names
+   and keep in-memory databases on the original connection.
+2. Carry namespace information through table requests, tab identity and
+   saved drafts. For PostgreSQL, keep database selection separate from
+   schema selection. Never restore a draft against a matching table name
+   in a different schema or file.
+3. Implement the adapter's transaction probes, interrupt handle, query
+   results and error classification. Keep the current MySQL-specific value,
+   pagination and SQL helpers inside their supported paths. Add driver-specific
+   quoting, parameter binding and generated SQL before enabling writes.
+4. Gate the connection manager, explorer actions, DDL editor, backup commands
+   and exports by backend capabilities. Exercise each enabled path against
+   a real disposable database, including cancellation and stale drafts.
+
 ## Keep one interactive connection per workspace
 
 A console, a table read and a table export must see the same uncommitted rows,
@@ -90,8 +140,8 @@ A missing acknowledgement can mean that the server committed the change
 before the connection failed. Reconnect explicitly and check the data.
 
 Console queries and transfers reserve a cancellation slot before scheduling.
-A control connection can interrupt a server query while its owner holds the
-interactive lock. The owner joins the cancellation worker before reusing
+The MySQL adapter can interrupt a server query over a separate control
+connection while its owner holds the interactive lock. The owner joins the cancellation worker before reusing
 the connection. A delayed cancellation must never target the next statement.
 Transfers also check the cancellation flag between local operations. Import
 batches committed before cancellation remain committed.

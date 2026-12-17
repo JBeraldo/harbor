@@ -1,5 +1,6 @@
 //! Database work is synchronous. Callers schedule it off the UI thread.
 mod backup;
+pub use backup::BackupOptions;
 mod catalog;
 mod execution;
 mod state;
@@ -8,35 +9,30 @@ mod tables;
 mod transfers;
 pub use state::{Decision, TransactionCommand, TransactionPolicy, TransactionState};
 
+pub use crate::driver::Namespace;
 use crate::{
-    connection::{self, ConnectionInfo},
+    connection::ConnectionInfo,
     database::{
         self, ChangePreview, PageCursor, QueryBatch, QueryResults, TableChangeRequest,
         TablePageQuery,
     },
+    driver::{self, Connection, Driver},
     error::DatabaseError,
     profiles::ProfileStore,
     query::control,
     table::{
-        metadata::{self, TableDetails, TableMetadata, TableMetadataCache},
-        row_ops::{self, CellRequest, FullCell},
+        metadata::{TableDetails, TableMetadata},
+        row_ops::{CellRequest, FullCell},
     },
     transfer::{self, ExportRequest, ImportRequest, Outcome, Progress, Tasks},
 };
 pub use catalog::{CompletionSchema, ExplorerCatalog};
-use mysql::{Conn, Opts, prelude::Queryable};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-struct Interactive {
-    conn: Conn,
-    table_metadata: TableMetadataCache,
-}
-
 pub struct DatabaseSession {
-    interactive: Mutex<Interactive>,
+    interactive: Mutex<Box<dyn Connection>>,
+    driver: Box<dyn Driver>,
     state: Mutex<SessionState>,
-    profile: Option<crate::profiles::ConnectionProfile>,
-    options: Opts,
     queries: Arc<control::Queries>,
     catalog: catalog::Catalog,
 }
@@ -70,58 +66,26 @@ impl DatabaseSession {
         profile_id: &str,
         password: Option<String>,
     ) -> Result<(Self, ConnectionInfo), DatabaseError> {
-        let profile = profiles.profile(profile_id)?;
-        let password = match password {
-            Some(password) => password,
-            None => profiles.get_password(&profile.id)?.ok_or_else(|| {
-                DatabaseError::Validation(
-                    "No password is saved for this connection. Enter it in Connection Manager."
-                        .into(),
-                )
-            })?,
-        };
-        let options = connection::connection_options(&profile, &password)
-            .map_err(DatabaseError::Validation)?;
-        let start = std::time::Instant::now();
-        let result = connection::open_connection(&profile, options.clone());
-        crate::diagnostics::connection(start, result.is_ok());
-        let (conn, info) = result?;
-        let mut session = Self::new(conn, options);
-        session.refresh_state(&mut session.lock()?.conn);
-        session.ensure_connected()?;
-        session.profile = Some(profile);
-        Ok((session, info))
+        driver::connect(profiles, profile_id, password)
     }
 
-    pub fn from_options(options: Opts) -> Result<Self, DatabaseError> {
-        Ok(Self::new(
-            Conn::new(options.clone()).map_err(DatabaseError::Connection)?,
-            options,
-        ))
+    pub(crate) fn initialize(&self) -> Result<(), DatabaseError> {
+        self.refresh_state(self.lock()?.as_mut());
+        self.ensure_connected()
     }
 
-    /// Bind local drafts to the account and endpoint without persisting credentials.
+    /// Stable driver-specific identity for local drafts, excluding credentials.
     pub fn recovery_target(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        let host = self.options.get_ip_or_hostname();
-        for field in [
-            host.as_ref(),
-            self.options.get_socket().unwrap_or_default(),
-            self.options.get_user().unwrap_or_default(),
-        ] {
-            hash.update((field.len() as u64).to_le_bytes());
-            hash.update(field.as_bytes());
-        }
-        hash.update(self.options.get_tcp_port().to_le_bytes());
-        format!("{:x}", hash.finalize())
+        self.driver.recovery_target()
     }
-
     pub fn production(&self) -> bool {
-        self.profile.as_ref().is_some_and(|p| p.production)
+        self.driver.production()
     }
     pub fn read_only(&self) -> bool {
-        self.profile.as_ref().is_some_and(|p| p.read_only)
+        self.driver.read_only()
+    }
+    pub fn transaction_sql(&self, command: TransactionCommand) -> &'static str {
+        self.driver.transaction_sql(command)
     }
     pub fn policy(&self) -> TransactionPolicy {
         match self.state() {
@@ -152,21 +116,23 @@ impl DatabaseSession {
             SessionState::Lost => TransactionState::default(),
         }
     }
+    fn connection_lost(&self, error: &DatabaseError) -> bool {
+        matches!(error, DatabaseError::Disconnected) || self.driver.connection_lost(error)
+    }
     fn observe_error(&self, error: Option<&DatabaseError>) {
-        if let Some(DatabaseError::MySql(e)) = error
-            && state::interrupted(e)
+        if error.is_some_and(|e| self.connection_lost(e))
             && let Ok(mut slot) = self.state.lock()
         {
             *slot = SessionState::Lost;
         }
     }
-    fn refresh_state(&self, conn: &mut Conn) {
+    fn refresh_state(&self, conn: &mut dyn Connection) {
         if self.disconnected() {
             return;
         }
-        let state = match TransactionState::read(conn) {
+        let state = match conn.transaction_state() {
             Ok(tx) => SessionState::Ready(tx),
-            Err(e) if state::interrupted(&e) => SessionState::Lost,
+            Err(e) if self.connection_lost(&e) => SessionState::Lost,
             Err(_) => SessionState::Ready(TransactionState::default()),
         };
         if let Ok(mut slot) = self.state.lock() {
@@ -180,15 +146,11 @@ impl DatabaseSession {
         }
         Ok(())
     }
-    fn new(conn: Conn, options: Opts) -> Self {
+    pub(crate) fn new(driver: impl Driver + 'static, conn: impl Connection + 'static) -> Self {
         Self {
-            profile: None,
             state: Mutex::new(SessionState::Ready(TransactionState::default())),
-            interactive: Mutex::new(Interactive {
-                conn,
-                table_metadata: TableMetadataCache::default(),
-            }),
-            options,
+            interactive: Mutex::new(Box::new(conn)),
+            driver: Box::new(driver),
             queries: Arc::default(),
             catalog: catalog::Catalog::default(),
         }
@@ -197,18 +159,18 @@ impl DatabaseSession {
     // A read may start a transaction in manual mode, including on an error path.
     fn interactive_read<T>(
         &self,
-        read: impl FnOnce(&mut Interactive) -> Result<T, DatabaseError>,
+        read: impl FnOnce(&mut dyn Connection) -> Result<T, DatabaseError>,
     ) -> Result<T, DatabaseError> {
         let mut live = self.lock()?;
-        let result = read(&mut live);
+        let result = read(live.as_mut());
         self.observe_error(result.as_ref().err());
         if self.transaction().autocommit == Some(false) {
-            self.refresh_state(&mut live.conn);
+            self.refresh_state(live.as_mut());
         }
         result
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Interactive>, DatabaseError> {
+    fn lock(&self) -> Result<MutexGuard<'_, Box<dyn Connection>>, DatabaseError> {
         let start = std::time::Instant::now();
         let live = self
             .interactive
@@ -224,6 +186,7 @@ pub use transfers::Transfer;
 mod tests {
     use super::*;
     use crate::test_support::{Server, query, select};
+    use mysql::Opts;
 
     #[test]
     #[ignore = "requires disposable MYSQL_TEST_URL"]
@@ -347,14 +310,15 @@ mod tests {
         let interactive = session.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = session.clone();
-        let worker = std::thread::spawn(move || tx.send(reader.completions(&db)).unwrap());
+        let name = db.clone();
+        let worker = std::thread::spawn(move || tx.send(reader.completions(&name)).unwrap());
         let first = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap()
             .unwrap();
         drop(interactive);
         worker.join().unwrap();
-        let db = session.options.get_db_name().unwrap();
+        let db = db.as_str();
         assert!(Arc::ptr_eq(&first, &session.completions(db).unwrap()));
         session
             .begin_query("read".into())

@@ -64,9 +64,7 @@ impl Workspace {
             Event::RequestDisconnect => self.request_disconnect(window, cx),
             Event::Connected(conn) => self.change_connection(Some(conn), window, cx),
             Event::Disconnected => self.change_connection(None, window, cx),
-            Event::BackupDatabase(db) => {
-                self.database_file(database::Operation::Backup(db), window, cx)
-            }
+            Event::BackupDatabase(db) => self.open_backup(db, window, cx),
             Event::SelectDatabase(db) => {
                 if !self.busy(cx) && self.may_switch(cx) {
                     self.explorer

@@ -1,6 +1,7 @@
 pub mod connection;
 pub mod database;
 mod diagnostics;
+mod driver;
 pub mod error;
 pub mod profiles;
 pub mod query;

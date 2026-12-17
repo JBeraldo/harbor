@@ -115,18 +115,18 @@ fn csv_preserves_midnight_datetime_and_timestamp() {
 #[test]
 fn task_slots_isolate_cancellation_and_release_on_completion() {
     let tasks = Arc::new(Tasks::default());
-    let job = tasks.begin("first".into(), Opts::default()).unwrap();
-    assert!(tasks.begin("second".into(), Opts::default()).is_err());
+    let job = tasks.begin("first".into()).unwrap();
+    assert!(tasks.begin("second".into()).is_err());
     tasks.cancel("unknown");
     assert!(!job.cancellation().load(Ordering::Relaxed));
     tasks.cancel("first");
     assert!(job.cancellation().load(Ordering::Relaxed));
     assert!(matches!(
-        job.attach(42),
+        job.attach(Box::new(|| panic!("cancelled before attachment"))),
         Err(crate::error::DatabaseError::Cancelled)
     ));
     drop(job);
-    assert!(tasks.begin("next".into(), Opts::default()).is_ok());
+    assert!(tasks.begin("next".into()).is_ok());
 }
 
 #[test]

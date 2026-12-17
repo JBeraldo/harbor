@@ -1,3 +1,4 @@
+mod backup;
 mod database;
 mod events;
 pub(crate) use events::Event;

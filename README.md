@@ -96,12 +96,17 @@ SQL exports generate INSERT statements for the original table or, for
 console queries, a table named `query_result`. They do not create the table.
 
 Right-click a database in the explorer and choose **Back up database…**.
-This leaves the active SQL database unchanged. To restore, open a SQL console,
+Choose tables and views, structure and data, and optional dump settings before
+selecting the output file. Routines and events apply to the whole database even
+when individual tables are selected. This leaves the active SQL database unchanged. To restore, open a SQL console,
 select the target database and choose **Restore SQL dump…** from the
 transaction indicator.
-Install matching vendor tools on Harbor’s PATH, either `mysqldump` and
-`mysql` or `mariadb-dump` and `mariadb`. Backups include routines, triggers
-and events, and use a separate connection with a single-transaction snapshot.
+Install matching vendor tools, either `mysqldump` and `mysql` or
+`mariadb-dump` and `mariadb`. Harbor searches PATH and common Homebrew
+locations on macOS. Homebrew users can install the MySQL client with
+`brew install mysql-client` or the MariaDB client with `brew install mariadb`.
+By default, backups include routines, triggers and events, and use a separate
+connection with a single-transaction snapshot.
 Avoid concurrent DDL and writes to nontransactional tables during backup.
 Restore only trusted SQL into a verified target. A dump can select other
 databases or leave partial changes if it fails. Refresh the explorer and
@@ -187,7 +192,10 @@ the query again.
 GPUI schedules database work on its background executor through
 [DatabaseSession](crates/harbor-core/src/session.rs). Console queries,
 table reads, and table exports share the interactive connection so they
-see the same transaction and session variables. Grid writes and CSV imports
+see the same transaction and session variables. The internal
+[driver interface](crates/harbor-core/src/driver.rs) currently has one
+[production adapter](crates/harbor-core/src/driver/mysql.rs) for MySQL
+and MariaDB. Grid writes and CSV imports
 use isolated connections. Cancellation uses a separate control connection.
 
 [Catalog reads](crates/harbor-core/src/session/catalog.rs) can use one

@@ -10,6 +10,8 @@ pub enum DatabaseError {
     Transaction(&'static str),
     #[error(transparent)]
     MySql(#[from] mysql::Error),
+    #[error("This database driver does not support {0}")]
+    Unsupported(&'static str),
     #[error("Database connection lock is unavailable")]
     Unavailable,
     #[error(

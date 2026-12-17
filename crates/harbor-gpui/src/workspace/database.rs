@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) enum Operation {
-    Backup(String),
+    Backup(String, harbor_core::session::BackupOptions),
     Restore,
 }
 
@@ -31,7 +31,7 @@ impl Workspace {
             return;
         };
         let session = conn.session;
-        let sql = command.sql();
+        let sql = session.transaction_sql(command);
         if !command.allowed(session.policy()) {
             return;
         }
@@ -67,13 +67,13 @@ impl Workspace {
         let Some(conn) = self.connection.clone() else {
             return;
         };
-        let (db, restore) = match operation {
-            Operation::Backup(db) => (db, false),
+        let (db, restore, options) = match operation {
+            Operation::Backup(db, options) => (db, false, options),
             Operation::Restore => {
                 let Some(db) = conn.database.clone() else {
                     return;
                 };
-                (db, true)
+                (db, true, harbor_core::session::BackupOptions::default())
             }
         };
         if restore && conn.session.policy().restore == Decision::Block {
@@ -132,8 +132,11 @@ impl Workspace {
                     });
                     let result = cx
                         .background_spawn(async move {
-                            conn.session
-                                .database_file(&conn.info.engine, &db, &path, restore)
+                            if restore {
+                                conn.session.database_file(&db, &path, true)
+                            } else {
+                                conn.session.backup_database(&db, &path, &options)
+                            }
                         })
                         .await;
                     status = match result {

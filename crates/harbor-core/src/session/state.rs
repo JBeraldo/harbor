@@ -1,23 +1,9 @@
-use mysql::{Conn, prelude::Queryable};
-
 #[derive(Clone, Copy)]
 pub(super) enum SessionState {
     Ready(TransactionState),
     Lost,
 }
 
-// SQL errors such as denied access to Performance Schema leave the connection usable.
-pub(super) fn interrupted(error: &mysql::Error) -> bool {
-    matches!(
-        error,
-        mysql::Error::IoError(_)
-            | mysql::Error::CodecError(_)
-            | mysql::Error::TlsError(_)
-            | mysql::Error::DriverError(
-                mysql::DriverError::PacketOutOfSync | mysql::DriverError::UnexpectedPacket
-            )
-    )
-}
 #[derive(Clone, Copy, Default, Debug)]
 pub struct TransactionState {
     pub active: Option<bool>,
@@ -35,33 +21,6 @@ impl TransactionState {
             (None, Some(false)) => "Transaction unknown · Autocommit off",
             _ => "Transaction unknown",
         }
-    }
-    pub(super) fn read(conn: &mut Conn) -> mysql::Result<Self> {
-        let Some((auto, maria)) = conn.query_first::<(bool, bool), _>(
-            "SELECT @@session.autocommit, VERSION() LIKE '%MariaDB%'",
-        )?
-        else {
-            return Ok(Self::default());
-        };
-        let sql = if maria {
-            "SELECT @@in_transaction"
-        } else {
-            // Do not report idle if transaction instrumentation is unavailable.
-            "SELECT EXISTS(SELECT 1 FROM performance_schema.events_transactions_current e
-             WHERE e.THREAD_ID=t.THREAD_ID AND e.STATE='ACTIVE' AND e.AUTOCOMMIT='NO')
-             FROM performance_schema.threads t WHERE t.PROCESSLIST_ID=CONNECTION_ID()
-             AND t.INSTRUMENTED='YES'
-             AND EXISTS (SELECT 1 FROM performance_schema.setup_instruments WHERE NAME='transaction' AND ENABLED='YES')
-             AND (SELECT COUNT(*) FROM performance_schema.setup_consumers WHERE NAME IN ('global_instrumentation','thread_instrumentation','events_transactions_current') AND ENABLED='YES')=3"
-        };
-        let active = match conn.query_first(sql) {
-            Err(e) if interrupted(&e) => return Err(e),
-            other => other.ok().flatten(),
-        };
-        Ok(Self {
-            autocommit: Some(auto),
-            active,
-        })
     }
 }
 
@@ -102,14 +61,6 @@ pub enum TransactionCommand {
 }
 
 impl TransactionCommand {
-    pub fn sql(self) -> &'static str {
-        match self {
-            Self::Begin => "START TRANSACTION",
-            Self::Commit => "COMMIT",
-            Self::Rollback => "ROLLBACK",
-        }
-    }
-
     pub fn allowed(self, policy: TransactionPolicy) -> bool {
         (match self {
             Self::Begin => policy.begin,

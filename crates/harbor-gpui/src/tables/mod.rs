@@ -626,7 +626,8 @@ impl TableView {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_size(px(14.))
                             .child(self.spec.table.clone()),
-                    ),
+                    )
+                    .when_some(self.busy, |bar, text| bar.child(hint(cx, text).flex_none())),
             )
             .when(data, |bar| {
                 bar.when(!self.connection.session.read_only(), |b| {
@@ -751,7 +752,6 @@ impl Render for TableView {
             .when(self.recovered.is_some() && self.panel.is_none(), |v| {
                 v.child(self.recovery_bar(cx))
             })
-            .when_some(self.busy, |v, text| v.child(hint(cx, text).px_3().py_1()))
             .when(!self.error.is_empty(), |v| {
                 v.child(
                     div()
