@@ -2,14 +2,16 @@ use mysql::{Row, Value, consts::ColumnType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub(super) const MAX_CELL_CHARS: usize = 500;
-const MAX_BINARY_BYTES: usize = 248;
+pub(crate) const MAX_CELL_CHARS: usize = 500;
+pub(crate) const MAX_BINARY_BYTES: usize = 248;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", content = "value")]
 pub enum SqlValue {
     #[serde(rename = "null")]
     Null,
+    #[serde(rename = "text")]
+    Text(String),
     #[serde(rename = "bytes")]
     Bytes(Vec<u8>),
     #[serde(rename = "int")]
@@ -81,6 +83,7 @@ impl SqlValue {
     pub(crate) fn to_mysql(&self) -> Result<Value, String> {
         match self {
             Self::Null => Ok(Value::NULL),
+            Self::Text(text) => Ok(Value::Bytes(text.as_bytes().to_vec())),
             Self::Bytes(value) => Ok(Value::Bytes(value.clone())),
             Self::Int(value) => value
                 .parse::<i64>()
@@ -121,6 +124,7 @@ impl SqlValue {
     pub(crate) fn preview(&self) -> String {
         match self {
             Self::Null => "NULL".to_owned(),
+            Self::Text(text) => format!("{text:?}"),
             Self::Bytes(value) => match String::from_utf8(value.clone()) {
                 Ok(text) => format!("{text:?}"),
                 Err(_) => {
@@ -281,7 +285,7 @@ pub(crate) fn display_value(value: &Value, binary: bool) -> String {
     }
 }
 
-fn format_binary(bytes: &[u8]) -> String {
+pub(crate) fn format_binary(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
     let preview = &bytes[..bytes.len().min(MAX_BINARY_BYTES)];
@@ -296,7 +300,7 @@ fn format_binary(bytes: &[u8]) -> String {
     value
 }
 
-pub(super) fn truncate_chars(value: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(value: &str, max_chars: usize) -> String {
     let mut characters = value.chars();
     let mut result = characters.by_ref().take(max_chars).collect::<String>();
     if characters.next().is_some() {

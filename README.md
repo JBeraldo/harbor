@@ -3,14 +3,49 @@
 [![CI](https://github.com/JBeraldo/harbor/actions/workflows/ci.yml/badge.svg)](https://github.com/JBeraldo/harbor/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-GPLv3-blue)](LICENSE)
 
-Harbor is a native desktop client for **MySQL and MariaDB**, written in Rust
-with GPUI. Explore a schema, run SQL, and edit rows in one workspace.
+Harbor is a native desktop client for **MySQL, MariaDB, PostgreSQL and SQLite**,
+written in Rust with GPUI. Explore a schema and run SQL in one workspace.
 
-In the table toolbar, click **✓** to apply all pending changes to that table
-or **×** to discard them. The trash icon marks rows for deletion until you
+On MySQL and MariaDB, click **✓** in the table toolbar to apply pending
+changes or **×** to discard them. The trash icon marks rows for deletion until you
 apply. Press **Enter** to stage an inline edit or new row, or **Esc** to
 cancel just the active edit. To inspect the SQL first, choose **⋯ → Review
-changes** after staging. SQL you run in the console goes directly to the server.
+changes** after staging. SQL you run in the console executes immediately.
+
+## Connect to PostgreSQL
+
+In **Connection Manager**, choose **New connection** and **PostgreSQL**.
+Enter your host, port (usually `5432`), username and database. A blank database
+uses the username. Verified TLS is on by default. For a private certificate
+authority, enter its PEM file under **CA certificate path**. For a local Unix
+socket, enter its directory under **Advanced connection options**.
+
+The explorer shows tables, views and columns in the current schema. Double-click
+a table or view to open a schema-qualified `SELECT` in a console. Review the SQL
+and choose **Run**. To browse a different schema, run `SET search_path TO my_schema`
+and choose **Refresh database objects**. Reconnect to change databases.
+
+Use the console for queries, writes and transactions. Results use PostgreSQL
+text formatting and support cached CSV export. Editable table tabs, table
+transfers, streaming exports and backup tools are unavailable for PostgreSQL.
+
+## Open a SQLite database
+
+In **Connection Manager**, create a profile, select **SQLite** and enter a
+name. Choose **Browse…** to open an existing file, enter an absolute path
+to create a file when you connect, or enter `:memory:` for a temporary
+database. A temporary database disappears when you disconnect. SQLite is
+bundled with Harbor and needs no server or password.
+
+The explorer shows tables and views in `main`. You can filter, sort and
+page through rows, follow foreign keys and inspect definitions. Use
+**Explain** to see the query plan for a read query.
+Use the SQL console to change data or schema. You can export cached console
+results to CSV. Grid edits, table transfers, streaming exports and the
+backup and restore commands are unavailable for SQLite.
+
+**Read-only** opens an existing file with SQLite write access disabled.
+Startup skips missing files. Deleting a profile leaves its database intact.
 
 ## What you can do
 
@@ -167,11 +202,12 @@ Make sure `~/.local/bin` is on your desktop session's `PATH`.
 
 ## Try your first query
 
-Open **Connection Manager**, create a profile for your server, and connect.
-Harbor stores profiles locally and can save passwords in the system keyring.
+Open **Connection Manager**, create a profile and connect. Harbor stores
+profiles locally and can save server passwords in the system keyring.
 
-Open a SQL console, paste the following query, and select **Run**. It works
-without a sample database.
+Open a SQL console and select **Run** after entering `SELECT sqlite_version()`
+for SQLite or `SELECT version()` for PostgreSQL. For MySQL or MariaDB, try
+the following query without a sample database.
 
 ```sql
 SELECT VERSION() AS server_version,
@@ -188,15 +224,19 @@ the query again.
   CSV transfers, and local storage.
 - [harbor-gpui](crates/harbor-gpui/) implements the native desktop interface.
 - [UI development guides](docs/gpui/) cover GPUI fundamentals and how Harbor uses GPUI Kit.
+- [Application architecture guidelines](docs/architecture/application.md) describe
+  the responsibilities and boundaries for changes across the workspace.
 
 GPUI schedules database work on its background executor through
 [DatabaseSession](crates/harbor-core/src/session.rs). Console queries,
 table reads, and table exports share the interactive connection so they
 see the same transaction and session variables. The internal
-[driver interface](crates/harbor-core/src/driver.rs) currently has one
-[production adapter](crates/harbor-core/src/driver/mysql.rs) for MySQL
-and MariaDB. Grid writes and CSV imports
-use isolated connections. Cancellation uses a separate control connection.
+[driver interface](crates/harbor-core/src/driver.rs) dispatches to
+[MySQL and MariaDB](crates/harbor-core/src/driver/mysql.rs),
+[PostgreSQL](crates/harbor-core/src/driver/postgres.rs) or
+[SQLite](crates/harbor-core/src/driver/sqlite.rs). MySQL grid writes and
+CSV imports use isolated connections. PostgreSQL and SQLite use one connection
+per session, including catalog reads and completions.
 
 [Catalog reads](crates/harbor-core/src/session/catalog.rs) can use one
 additional connection per session. Profiles with startup SQL use the
@@ -216,13 +256,14 @@ standard error. They include query timings, preview counts, connection and
 cancellation outcomes, and interactive lock waits of at least 10 ms. These
 events omit SQL text, credentials, row contents and server error messages.
 
-Run the workspace tests without a database server.
+Run the workspace tests without a database server. These include SQLite tests
+against temporary files and private in-memory databases.
 
 ```sh
 cargo test --locked --workspace
 ```
 
-With Docker running, test against disposable MySQL 8.0 and MariaDB 11.4
+With Docker running, test against disposable MySQL 8.0, MariaDB 11.4 and PostgreSQL 17
 containers. The script isolates application settings in a temporary home
 directory and removes the containers afterward.
 
@@ -230,8 +271,11 @@ directory and removes the containers afterward.
 bash scripts/test-gpui-databases.sh
 ```
 
-These tests modify data. If you set `MYSQL_TEST_URL` manually, use a
-disposable database.
+These tests modify data. Use disposable databases for `MYSQL_TEST_URL` and
+`POSTGRES_TEST_URL`. To run just the PostgreSQL tests, set `POSTGRES_TEST_URL`
+to a loopback connection URL and run
+`cargo test --locked --workspace postgres -- --include-ignored`. For verified TLS with a private test
+CA, also set `POSTGRES_TEST_CA` to its PEM file.
 
 ## License
 

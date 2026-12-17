@@ -28,12 +28,13 @@ impl Console {
                 .as_ref()
                 .is_none_or(|c| c.session.disconnected());
         let connection = self.connection.as_ref();
+        let mysql = connection.is_some_and(|c| c.info.engine.is_mysql_family());
         let owner = cx.weak_entity();
         let db = connection
             .and_then(|c| c.database.clone())
             .unwrap_or_else(|| "Select database".into());
         let select = tool("select-db", db, IconName::ChevronDown)
-            .disabled(locked)
+            .disabled(locked || !mysql)
             .dropdown_menu(move |mut menu, _, cx| {
                 let Some(view) = owner.upgrade() else {
                     return menu;
@@ -117,32 +118,35 @@ impl Console {
                             let save = owner.clone();
                             let rename = owner.clone();
                             let mut menu = menu;
-                            for (label, ext) in [
-                                ("Run SELECT to CSV…", "csv"),
-                                ("Run SELECT to JSON…", "json"),
-                                ("Run SELECT to SQL (query_result)…", "sql"),
-                            ] {
-                                let target = owner.clone();
-                                menu =
-                                    menu.item(PopupMenuItem::new(label).disabled(locked).on_click(
-                                        move |_, _, cx| {
-                                            let _ =
-                                                target.update(cx, |this, cx| this.stream(ext, cx));
-                                        },
-                                    ));
+                            if mysql {
+                                for (label, ext) in [
+                                    ("Run SELECT to CSV…", "csv"),
+                                    ("Run SELECT to JSON…", "json"),
+                                    ("Run SELECT to SQL (query_result)…", "sql"),
+                                ] {
+                                    let target = owner.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label).disabled(locked).on_click(
+                                            move |_, _, cx| {
+                                                let _ = target
+                                                    .update(cx, |this, cx| this.stream(ext, cx));
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu = menu.separator();
                             }
-                            menu.separator()
-                                .item(PopupMenuItem::new("Save As…").on_click(move |_, _, cx| {
-                                    let _ = save.update(cx, |_, cx| {
-                                        cx.emit(Event::SaveConsole { save_as: true })
-                                    });
-                                }))
-                                .item(PopupMenuItem::new("Rename Console…").on_click(
-                                    move |_, _, cx| {
-                                        let _ = rename
-                                            .update(cx, |_, cx| cx.emit(Event::RenameConsole));
-                                    },
-                                ))
+                            menu.item(PopupMenuItem::new("Save As…").on_click(move |_, _, cx| {
+                                let _ = save.update(cx, |_, cx| {
+                                    cx.emit(Event::SaveConsole { save_as: true })
+                                });
+                            }))
+                            .item(
+                                PopupMenuItem::new("Rename Console…").on_click(move |_, _, cx| {
+                                    let _ =
+                                        rename.update(cx, |_, cx| cx.emit(Event::RenameConsole));
+                                }),
+                            )
                         }
                     }),
             )

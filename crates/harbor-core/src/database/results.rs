@@ -15,13 +15,14 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
 // Conservative per-row allowance for the parallel preview vectors and spare capacity.
-const PREVIEW_ROW_OVERHEAD: usize = 192;
-const MAX_QUERY_EXPORT_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const PREVIEW_ROW_OVERHEAD: usize = 192;
+pub(crate) const MAX_QUERY_RESULTS: usize = 20;
+pub(crate) const MAX_QUERY_EXPORT_BYTES: u64 = 64 * 1024 * 1024;
 
-pub(super) struct LimitedExport {
-    pub(super) file: tempfile::NamedTempFile,
-    pub(super) written: u64,
-    pub(super) limit: u64,
+pub(crate) struct LimitedExport {
+    pub(crate) file: tempfile::NamedTempFile,
+    pub(crate) written: u64,
+    pub(crate) limit: u64,
 }
 
 impl std::io::Write for LimitedExport {
@@ -41,7 +42,7 @@ impl std::io::Write for LimitedExport {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryResults {
     pub columns: Vec<String>,
@@ -64,7 +65,7 @@ pub(super) struct PageRows<'a> {
     pub(super) cursor_order: &'a [OrderColumn<'a>],
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryBatch {
     pub results: Vec<QueryResults>,
@@ -118,7 +119,7 @@ pub(crate) fn run_with_budget(
     };
     let mut remaining_export_bytes = MAX_QUERY_EXPORT_BYTES;
     while let Some(mut result_set) = query_result.iter() {
-        if batch.results.len() == 20 {
+        if batch.results.len() == MAX_QUERY_RESULTS {
             // Drain the protocol, including any server error, without formatting omitted rows.
             if let Some(error) = result_set.find_map(Result::err) {
                 batch.error = Some(error.into());

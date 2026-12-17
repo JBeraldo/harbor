@@ -218,7 +218,7 @@ impl Workspace {
             if self
                 .pending
                 .as_ref()
-                .is_some_and(|state| state.profile_id == conn.profile_id)
+                .is_some_and(|state| state.matches_connection(conn))
                 && let Some(state) = self.pending.take()
             {
                 for (id, spec) in state.tables {

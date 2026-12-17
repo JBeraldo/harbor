@@ -16,6 +16,7 @@ pub type CompletionSchema = BTreeMap<String, Vec<String>>;
 
 #[derive(Default)]
 pub struct ExplorerCatalog {
+    pub schema: Option<String>,
     pub tables: Vec<String>,
     pub views: Vec<String>,
     pub columns: BTreeMap<String, Vec<(String, String)>>,
@@ -67,7 +68,11 @@ impl ExplorerCatalog {
                         .sum::<usize>()
             })
             .sum::<usize>();
-        size_of::<Self>() + names + groups + pairs
+        size_of::<Self>()
+            + self.schema.as_ref().map_or(0, String::capacity)
+            + names
+            + groups
+            + pairs
     }
 }
 

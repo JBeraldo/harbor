@@ -321,15 +321,25 @@ impl Console {
                 cx,
             );
         }
-        if self.connection.is_none() {
-            return self.warn("Connect to a database server first.", cx);
-        }
+        let Some(connection) = &self.connection else {
+            return self.warn("Connect to a database first.", cx);
+        };
         let selected = self.selected_sql(cx);
         let sql = selected.trim();
         if sql.is_empty() {
             return self.warn("Enter a query first.", cx);
         }
-        let sql = if explain {
+        let sqlite = connection.info.engine == harbor_core::connection::DatabaseEngine::Sqlite;
+        let sql = if explain && sqlite {
+            format!("EXPLAIN QUERY PLAN {sql}")
+        } else if explain
+            && connection.info.engine == harbor_core::connection::DatabaseEngine::Postgres
+        {
+            if !connection.session.read_only_query(sql) {
+                return self.warn("Select a single read query to explain.", cx);
+            }
+            format!("EXPLAIN {sql}")
+        } else if explain {
             match sql::explain(sql) {
                 Ok(sql) => sql,
                 Err(e) => return self.warn(e, cx),
@@ -337,19 +347,15 @@ impl Console {
         } else {
             sql.to_owned()
         };
-        let production = self
-            .connection
-            .as_ref()
-            .is_some_and(|c| c.session.production());
-        if self
-            .connection
-            .as_ref()
-            .is_some_and(|c| c.session.read_only())
-            && !harbor_core::sql::read_only_query(&sql)
-        {
+        let production = connection.session.production();
+        let read_only_query = connection.session.read_only_query(&sql);
+        if explain && sqlite && !read_only_query {
+            return self.warn("Select a single read query to explain.", cx);
+        }
+        if connection.session.read_only() && !read_only_query {
             return self.warn("Read-only connection. Run one read query at a time.", cx);
         }
-        if !sql::confirm(&sql) && (!production || harbor_core::sql::read_only_query(&sql)) {
+        if !sql::confirm(&sql, connection.info.engine) && (!production || read_only_query) {
             return self.run(sql, window, cx);
         }
         self.confirming = true;
@@ -421,6 +427,46 @@ mod database_ui_tests {
             session: Arc::new(DatabaseSession::from_options(options.clone()).unwrap()),
             database,
         };
+        exercise_console(connection, cx).await;
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "requires disposable POSTGRES_TEST_URL"]
+    async fn postgres_console_displays_rows_and_errors(cx: &mut TestAppContext) {
+        use harbor_core::profiles::{ConnectionProfile, ProfileStore};
+        use tokio_postgres::config::Host;
+        let config = std::env::var("POSTGRES_TEST_URL")
+            .unwrap()
+            .parse::<tokio_postgres::Config>()
+            .unwrap();
+        let Host::Tcp(host) = &config.get_hosts()[0] else {
+            panic!("Use a TCP test URL")
+        };
+        let ca = std::env::var("POSTGRES_TEST_CA").ok();
+        let profile: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "id": "pg", "name": "PostgreSQL", "backend": "postgres",
+            "host": host, "port": config.get_ports().first().copied().unwrap_or(5432),
+            "username": config.get_user().unwrap(), "database": config.get_dbname().unwrap(),
+            "tlsMode": if ca.is_some() { "required" } else { "disabledLocal" },
+            "tlsCaPath": ca.unwrap_or_default()
+        }))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path().join("profiles.json"));
+        store.save_profile(profile, None, false).unwrap();
+        let password = String::from_utf8(config.get_password().unwrap_or_default().into()).unwrap();
+        let (session, info) = DatabaseSession::connect(&store, "pg", Some(password)).unwrap();
+        let connection = Connection {
+            profile_id: "pg".into(),
+            database: info.selected_database.clone(),
+            info: Arc::new(info),
+            session: Arc::new(session),
+        };
+        exercise_console(connection, cx).await;
+    }
+
+    async fn exercise_console(connection: Connection, cx: &mut TestAppContext) {
+        let postgres = connection.info.engine == DatabaseEngine::Postgres;
         cx.update(crate::init);
         let mut console = None;
         let handle = cx.add_window(|window, cx| {
@@ -436,6 +482,9 @@ mod database_ui_tests {
                 this.history_store = QueryHistoryStore::new(dir.path().join("history.json"));
             });
             window.render_frame(cx);
+            if postgres {
+                assert_eq!(window.find("select-db").disabled(), Some(true));
+            }
             window.click("run-sql", cx);
         })
         .unwrap();
@@ -475,6 +524,16 @@ mod database_ui_tests {
         .await;
         cx.update(|cx| {
             let console = console.read(cx);
+            if postgres {
+                assert!(
+                    console
+                        .execution
+                        .as_ref()
+                        .unwrap()
+                        .message
+                        .contains("42P01")
+                );
+            }
             let result = console
                 .results
                 .as_ref()

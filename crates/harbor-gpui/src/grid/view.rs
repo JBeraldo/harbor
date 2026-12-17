@@ -40,7 +40,7 @@ impl TableDelegate for Rows {
                 self.sort.filter(|(column, _)| *column == c),
                 |header, (_, descending)| header.child(if descending { "↓" } else { "↑" }),
             )
-            .when(self.editable, |d| {
+            .when(self.sortable, |d| {
                 d.cursor_pointer().on_click(move |_, _, cx| {
                     let _ = owner.update(cx, |grid, cx| {
                         if !grid.disabled {
@@ -369,7 +369,7 @@ impl Grid {
             .gap_1()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .when(!self.editable || count != total, |bar| {
+            .when(self.metadata.is_none() || count != total, |bar| {
                 bar.child(div().flex_none().px_1().child(if count == total {
                     format!("{total} rows")
                 } else {
@@ -398,7 +398,7 @@ impl Render for Grid {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .when(!self.editable, |v| {
+            .when(self.metadata.is_none(), |v| {
                 v.child(
                     h_flex()
                         .id("grid-tools")

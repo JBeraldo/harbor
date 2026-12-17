@@ -18,6 +18,7 @@ fn disconnected_workspace_preserves_the_pending_active_table(cx: &mut TestAppCon
             this.session_path = Some(path.clone());
             this.pending = Some(Session {
                 profile_id: "profile".into(),
+                table_target: Some("original".into()),
                 active: "table-1".into(),
                 tables: vec![(
                     "table-1".into(),
@@ -35,6 +36,7 @@ fn disconnected_workspace_preserves_the_pending_active_table(cx: &mut TestAppCon
     .unwrap();
     let restored = Session::load(&path).unwrap();
     assert_eq!(restored.profile_id, "profile");
+    assert_eq!(restored.table_target.as_deref(), Some("original"));
     assert_eq!(restored.active, "table-1");
     assert_eq!(restored.tables[0].1.table, "users");
 }

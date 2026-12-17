@@ -88,7 +88,7 @@ fn modes(col: &ColumnInfo, duplicate: bool, primary: bool) -> Vec<Mode> {
 
 impl TableView {
     fn editable(&self, r: usize, c: usize) -> bool {
-        if self.recovered.is_some() || self.connection.session.read_only() {
+        if self.recovered.is_some() || !self.connection.can_edit_rows() {
             return false;
         }
         let Some(data) = &self.data else { return false };
@@ -176,7 +176,7 @@ impl TableView {
     }
 
     pub(super) fn toggle_delete(&mut self, rows: &[usize], cx: &mut Context<Self>) {
-        if self.locked() || self.connection.session.read_only() {
+        if self.locked() || !self.connection.can_edit_rows() {
             return;
         }
         let Some(data) = &self.data else { return };
@@ -410,7 +410,7 @@ impl TableView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locked() || self.connection.session.read_only() {
+        if self.locked() || !self.connection.can_edit_rows() {
             return;
         }
         let (Some(data), Some(meta)) = (&self.data, &self.metadata) else {

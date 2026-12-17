@@ -20,24 +20,90 @@ happens at operation boundaries. Protocol row iteration stays in the adapter.
   `ImportConnection` keeps CSV writes separate from console transactions.
   Optional operations return `DatabaseError::Unsupported` by default.
 
-[MySQL and MariaDB](../../crates/harbor-core/src/driver/mysql.rs) share the
-only production adapter. Existing profiles still select it. The adapter
-resolves credentials and chooses backup tools from the server family it
-detected at login. Callers use `session.transaction_sql(command)` and
-`session.database_file(db, path, restore)` so the UI does not select a
-dialect or executable.
+Profiles without a `backend` field default to `mysql`. The
+[MySQL and MariaDB adapter](../../crates/harbor-core/src/driver/mysql.rs)
+chooses backup tools from the server family detected at login. The
+[PostgreSQL adapter](../../crates/harbor-core/src/driver/postgres.rs) connects
+to a fixed database and resolves schema names separately. The UI uses
+`session.transaction_sql(command)` for dialect-specific transaction commands.
+
+### PostgreSQL
+
+Profiles use `backend: "postgres"`. The adapter runs a Tokio network worker
+for the session and sends cancellation through the live client's cancel token.
+Login and cancellation use the same TLS settings. If the transport stops
+responding past the cancellation grace period, Harbor retires the connection.
+
+The console consumes one simple-query stream per batch. This keeps the server
+responsible for statement boundaries and preserves completed results if a
+later statement fails. The client exposes column names and text values on
+this path, so binary and JSON types have no special rendering. Catalog queries
+bind schema names separately and use the interactive connection to see the
+current search path and uncommitted objects.
+
+The transaction probe compares the server's transaction and statement start
+times in a separate simple query. A failed transaction returns SQLSTATE
+`25P02` and stays active until the user ends it. Read-only profiles request
+`default_transaction_read_only` at login and restrict console input to one
+recognized read. Unknown functions and ambiguous quoting fail that check.
+
+### SQLite
+
+The [SQLite adapter](../../crates/harbor-core/src/driver/sqlite.rs) uses
+bundled SQLite. Profiles use `backend: "sqlite"` and `sqlitePath` for an
+absolute file path or `:memory:`. Dispatch skips credential lookup. File
+recovery identity uses the canonical path. Each in-memory session has its
+own identity. The explorer and generated table queries target `main` even
+when temporary or attached databases contain identically named objects.
+
+The console, catalog and table browser share a connection so they see
+uncommitted schema and data. SQLite parses batches one statement at a time,
+including triggers. The session probes autocommit after execution and uses
+the connection's interrupt handle for cancellation. Read-only profiles
+combine read-only open flags, SQLite's `query_only` setting and a single-read
+SQL policy. Writable connections enable foreign keys by default.
+
+The table browser uses quoted identifiers, bound values and offset pagination.
+Writes go through the SQL console. Grid edits, isolated imports, table exports,
+streaming exports and backup tools remain unsupported. The console still
+spools results for cached CSV export. Run `cargo test --locked --workspace sqlite`
+to exercise the driver and UI without a database server.
+
+### Required behavior for every backend
+
+| Area | Driver contract |
+| --- | --- |
+| Profile and identity | Report production and read-only flags, a query timeout and a stable recovery target. Distinguish different accounts or files and exclude credentials. |
+| SQL policy | Classify the entire input. Reject ambiguous reads and mixed read/write batches for read-only execution and streaming. Return false from `streamable_query` if streaming is unavailable. Only claim schema preservation when certain. |
+| Execution | Honor the preview byte budget and retain earlier results if a later statement fails. Report the current database even after a statement error. Use `None` when there is no selected database. |
+| Transactions | Supply the dialect's begin, commit and rollback commands. Probe the live connection for transaction and autocommit state. Report unknown values as `None` so the session can guard transitions. |
+| Cancellation and errors | Interrupt only the current connection. Distinguish a lost connection from a failed statement so a recoverable error leaves the console usable. |
+| Metadata | Clear adapter caches on `invalidate_metadata` if present. The session invalidates both cache layers after a failed batch or a possible schema change. |
+
+### Optional capabilities
+
+| Capability | How to enable it | Default |
+| --- | --- | --- |
+| Catalog and completions | Implement `Connection::catalog` or supply a separate reader through `Driver::open_catalog` when it sees equivalent state. | Try the live connection, then report unsupported if it has no reader. |
+| Table browsing and previews | Implement `Connection::tables` with a `Tables` reader. | Unsupported |
+| Database switching | Implement `Connection::select_database` when switching in place is safe. | Unsupported |
+| Exports | Implement `Connection::export` for tables and `Connection::stream` for eligible SQL. | Unsupported |
+| Isolated writes | Implement `Driver::open_import` for CSV and `Driver::apply_changes` for grid edits. Keep both outside console transactions. | Unsupported |
+| Backup and restore | Implement `Driver::database_file` for the supported directions and options. | Unsupported |
 
 ### Adding another backend
 
-The [contract tests](../../crates/harbor-core/src/driver/tests.rs) run
-without a server. They cover transaction syntax, preview budgets,
-schema-aware completions, cancellation and connection loss. They do not
-exercise a PostgreSQL or SQLite library.
+Run `cargo test --locked -p harbor-core driver::` for the offline
+[contract tests](../../crates/harbor-core/src/driver/tests.rs). Call
+`check_query_policy` from each adapter's tests with a simple read, a schema
+change and a mixed batch in its dialect. The adapters and the local test
+driver share these checks. The local driver also exercises session guards,
+preview budgets, cache reuse and invalidation, optional operation failures,
+cancellation and connection loss. Live protocol behavior needs separate tests.
 
 1. Extend saved profiles and the connection manager with a backend choice.
    Preserve the existing default for older files. Dispatch before resolving
-   a password. For SQLite, store the file path separately from SQL names
-   and keep in-memory databases on the original connection.
+   a password.
 2. Carry namespace information through table requests, tab identity and
    saved drafts. For PostgreSQL, keep database selection separate from
    schema selection. Never restore a draft against a matching table name

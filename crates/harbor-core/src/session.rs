@@ -84,6 +84,9 @@ impl DatabaseSession {
     pub fn read_only(&self) -> bool {
         self.driver.read_only()
     }
+    pub fn read_only_query(&self, sql: &str) -> bool {
+        self.driver.read_only_query(sql)
+    }
     pub fn transaction_sql(&self, command: TransactionCommand) -> &'static str {
         self.driver.transaction_sql(command)
     }

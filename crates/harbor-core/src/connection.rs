@@ -9,12 +9,18 @@ use std::time::Duration;
 pub enum DatabaseEngine {
     MySql,
     MariaDb,
+    Postgres,
+    Sqlite,
 }
 
 impl DatabaseEngine {
+    pub fn is_mysql_family(self) -> bool {
+        matches!(self, Self::MySql | Self::MariaDb)
+    }
+
     pub fn drop_check_keyword(self) -> &'static str {
         match self {
-            Self::MariaDb => "CONSTRAINT",
+            Self::MariaDb | Self::Postgres | Self::Sqlite => "CONSTRAINT",
             Self::MySql => "CHECK",
         }
     }
@@ -29,6 +35,9 @@ impl DatabaseEngine {
             (Self::MariaDb, false) => "mariadb-dump",
             (Self::MySql, true) => "mysql",
             (Self::MySql, false) => "mysqldump",
+            (Self::Postgres, true) => "psql",
+            (Self::Postgres, false) => "pg_dump",
+            (Self::Sqlite, _) => "sqlite3",
         }
     }
 }
@@ -141,6 +150,8 @@ mod tests {
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback());
         let mut profile = ConnectionProfile {
+            backend: crate::profiles::DatabaseBackend::MySql,
+            sqlite_path: String::new(),
             id: "integration".into(),
             name: "Integration".into(),
             host,

@@ -3,31 +3,70 @@ pub fn quote_identifier(identifier: &str) -> String {
 }
 
 pub fn tokens(sql: &str, escapes: bool) -> Result<Vec<&str>, &'static str> {
+    tokenize(sql, Dialect::MySql { escapes })
+}
+
+pub fn sqlite_tokens(sql: &str) -> Result<Vec<&str>, &'static str> {
+    tokenize(sql, Dialect::Sqlite)
+}
+
+/// Conservative tokens for PostgreSQL safety checks. Unsupported quoting
+/// must prompt for confirmation or reject an operation that requires a read.
+pub fn postgres_tokens(sql: &str) -> Result<Vec<&str>, &'static str> {
+    tokenize(sql, Dialect::Postgres)
+}
+
+enum Dialect {
+    MySql { escapes: bool },
+    Sqlite,
+    Postgres,
+}
+
+fn tokenize(sql: &str, dialect: Dialect) -> Result<Vec<&str>, &'static str> {
+    let mysql = matches!(dialect, Dialect::MySql { .. });
+    let escapes = matches!(dialect, Dialect::MySql { escapes: true });
+    let postgres = matches!(dialect, Dialect::Postgres);
     let s = sql.as_bytes();
     let mut words = Vec::new();
     let mut i = 0;
     while i < s.len() {
         let start = i;
         match s[i] {
+            b'$' | b'`' | 0 if postgres => return Err("Ambiguous PostgreSQL quoting."),
             b'/' if s[i..].starts_with(b"/*") => {
-                if s[i..].starts_with(b"/*!") || s[i..].starts_with(b"/*M!") {
+                if mysql && (s[i..].starts_with(b"/*!") || s[i..].starts_with(b"/*M!")) {
                     return Err("Select a query without executable comments to explain.");
                 }
                 let end = sql[i + 2..].find("*/").ok_or("Unclosed SQL comment.")?;
+                if postgres && sql[i + 2..i + 2 + end].contains("/*") {
+                    return Err("Nested PostgreSQL comments require manual review.");
+                }
                 i += end + 4;
             }
             b'#' | b'-'
-                if s[i] == b'#'
+                if (mysql && s[i] == b'#')
                     || (s[i..].starts_with(b"--")
-                        && s.get(i + 2).is_none_or(|b| *b <= 32 || *b == 127)) =>
+                        && (!mysql || s.get(i + 2).is_none_or(|b| *b <= 32 || *b == 127))) =>
             {
-                i += sql[i..].find('\n').unwrap_or(s.len() - i);
+                let end = if postgres {
+                    sql[i..].find(['\n', '\r'])
+                } else {
+                    sql[i..].find('\n')
+                };
+                i += end.unwrap_or(s.len() - i);
+            }
+            b'[' if matches!(dialect, Dialect::Sqlite) => {
+                i += sql[i..].find(']').ok_or("Unclosed SQLite identifier.")? + 1;
+                words.push(&sql[start..i]);
             }
             quote @ (b'\'' | b'"' | b'`') => {
                 i += 1;
                 loop {
                     let &b = s.get(i).ok_or("Unclosed SQL string or identifier.")?;
                     i += 1;
+                    if postgres && b == b'\\' && quote == b'\'' {
+                        return Err("Backslash escapes require manual review.");
+                    }
                     if escapes && b == b'\\' && quote != b'`' {
                         i += 1;
                     } else if b == quote {

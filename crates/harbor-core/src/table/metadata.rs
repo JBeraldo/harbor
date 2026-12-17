@@ -23,7 +23,7 @@ pub struct IndexInfo {
     pub unique: bool,
     pub columns: Vec<String>,
     #[serde(skip)]
-    directions: Vec<Option<bool>>,
+    pub(crate) directions: Vec<Option<bool>>,
 }
 
 #[derive(Clone, Serialize)]

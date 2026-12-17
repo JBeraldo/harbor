@@ -67,6 +67,9 @@ impl Workspace {
         let Some(conn) = self.connection.clone() else {
             return;
         };
+        if !conn.info.engine.is_mysql_family() {
+            return;
+        }
         let (db, restore, options) = match operation {
             Operation::Backup(db, options) => (db, false, options),
             Operation::Restore => {

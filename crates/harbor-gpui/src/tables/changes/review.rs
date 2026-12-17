@@ -45,7 +45,7 @@ impl TableView {
             || self.busy()
             || self.session_busy
             || self.csv.is_some()
-            || self.connection.session.read_only()
+            || !self.connection.can_edit_rows()
         {
             return;
         }

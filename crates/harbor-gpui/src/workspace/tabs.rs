@@ -181,6 +181,9 @@ impl Workspace {
         let Some(conn) = self.connection.clone() else {
             return;
         };
+        if conn.info.engine == harbor_core::connection::DatabaseEngine::Postgres {
+            return;
+        }
         if spec.equality_filters.is_empty() {
             for tab in &self.tabs {
                 if let Tab::Table { id, view } = tab {
@@ -198,7 +201,7 @@ impl Workspace {
                 }
             }
         }
-        let draft = if self.recover_rows && !conn.session.read_only() {
+        let draft = if self.recover_rows && conn.can_edit_rows() {
             self.waiting_drafts
                 .iter()
                 .find(|(_, draft)| draft.matches(&conn, &spec))

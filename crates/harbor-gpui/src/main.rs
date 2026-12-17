@@ -27,6 +27,12 @@ pub struct Connection {
     pub database: Option<String>,
 }
 
+impl Connection {
+    fn can_edit_rows(&self) -> bool {
+        self.info.engine.is_mysql_family() && !self.session.read_only()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TableSpec {

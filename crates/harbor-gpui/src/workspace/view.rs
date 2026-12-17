@@ -259,33 +259,41 @@ impl Workspace {
                     cx.listener(move |this, _, w, cx| this.transaction_action(command, w, cx)),
                 )
         };
+        let status = Button::new("session-actions")
+            .ghost()
+            .rounded_full()
+            .child(Icon::new(icon).with_size(px(17.)).text_color(color));
+        let status = if conn.info.engine.is_mysql_family() {
+            status
+                .accessibility_label(format!("{label} · Session actions"))
+                .tooltip(format!("{label} · Session actions and restore"))
+                .child(Icon::new(IconName::ChevronDown).xsmall())
+                .dropdown_menu(move |menu, _, _| {
+                    let owner = owner.clone();
+                    menu.item(
+                        PopupMenuItem::new("Restore SQL dump…")
+                            .disabled(restore_disabled)
+                            .on_click(move |_, w, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.database_file(database::Operation::Restore, w, cx)
+                                });
+                            }),
+                    )
+                })
+                .into_any_element()
+        } else {
+            status
+                .accessibility_label(label)
+                .tooltip(label)
+                .into_any_element()
+        };
         glass(cx)
             .id("transaction-bar")
             .when(state.active != Some(false), |bar| {
                 bar.border_color(color.opacity(0.45))
                     .bg(color.opacity(0.12))
             })
-            .child(
-                Button::new("session-actions")
-                    .ghost()
-                    .rounded_full()
-                    .accessibility_label(format!("{label} · Session actions"))
-                    .tooltip(format!("{label} · Session actions and restore"))
-                    .child(Icon::new(icon).with_size(px(17.)).text_color(color))
-                    .child(Icon::new(IconName::ChevronDown).xsmall())
-                    .dropdown_menu(move |menu, _, _| {
-                        let owner = owner.clone();
-                        menu.item(
-                            PopupMenuItem::new("Restore SQL dump…")
-                                .disabled(restore_disabled)
-                                .on_click(move |_, w, cx| {
-                                    let _ = owner.update(cx, |this, cx| {
-                                        this.database_file(database::Operation::Restore, w, cx)
-                                    });
-                                }),
-                        )
-                    }),
-            )
+            .child(status)
             .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
             .child(action(
                 "begin-transaction",

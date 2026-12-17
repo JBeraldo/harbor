@@ -7,6 +7,22 @@ use std::path::PathBuf;
 #[cfg(not(all(debug_assertions, target_os = "macos")))]
 const KEYRING_SERVICE: &str = "com.example.harbor";
 
+/// The protocol selected before login. MySQL and MariaDB share a backend.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseBackend {
+    #[default]
+    MySql,
+    Postgres,
+    Sqlite,
+}
+
+impl DatabaseBackend {
+    pub fn uses_password(self) -> bool {
+        self != Self::Sqlite
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TlsMode {
@@ -28,8 +44,15 @@ pub fn default_query_timeout() -> u64 {
 pub struct ConnectionProfile {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub backend: DatabaseBackend,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sqlite_path: String,
+    #[serde(default)]
     pub host: String,
+    #[serde(default)]
     pub port: u16,
+    #[serde(default)]
     pub username: String,
     #[serde(default)]
     pub database: String,
@@ -68,12 +91,81 @@ fn default_password_valid() -> bool {
 }
 
 impl ConnectionProfile {
+    pub fn sqlite(id: String, name: String, sqlite_path: String) -> Self {
+        Self {
+            id,
+            name,
+            backend: DatabaseBackend::Sqlite,
+            sqlite_path,
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            database: String::new(),
+            tls_mode: TlsMode::default(),
+            tls_ca_path: String::new(),
+            query_timeout_seconds: default_query_timeout(),
+            connect_timeout_seconds: default_connect_timeout(),
+            write_timeout_seconds: None,
+            socket_path: String::new(),
+            tls_client_cert_path: String::new(),
+            tls_client_key_path: String::new(),
+            production: false,
+            read_only: false,
+            compression: false,
+            tcp_keepalive_seconds: None,
+            init_sql: String::new(),
+            password_valid: false,
+        }
+    }
+
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        if self.backend == DatabaseBackend::Sqlite {
+            return self.backend == other.backend && self.sqlite_path == other.sqlite_path;
+        }
+        self.backend == other.backend
+            && self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.socket_path == other.socket_path
+    }
+
     pub fn validate_connection_settings(&self) -> Result<(), String> {
+        if self.backend == DatabaseBackend::Postgres {
+            if self.compression || self.write_timeout_seconds.is_some() {
+                return Err(
+                    "PostgreSQL does not support protocol compression or a separate write timeout."
+                        .into(),
+                );
+            }
+            if self.host.starts_with('/')
+                || (!self.socket_path.is_empty() && !self.socket_path.starts_with('/'))
+            {
+                return Err(
+                    "Use an absolute directory in the Unix socket field and a host name in Host."
+                        .into(),
+                );
+            }
+        }
         if (self.read_only || self.production) && !self.init_sql.trim().is_empty() {
             return Err("Remove startup SQL before enabling read-only or production mode.".into());
         }
         if !(1..=3600).contains(&self.query_timeout_seconds) {
             return Err("Query timeout must be between 1 and 3600 seconds".into());
+        }
+        if self.backend == DatabaseBackend::Sqlite {
+            if self.sqlite_path != ":memory:"
+                && (!std::path::Path::new(&self.sqlite_path).is_absolute()
+                    || self.sqlite_path.contains('\0'))
+            {
+                return Err("Enter an absolute SQLite file path or :memory:".into());
+            }
+            return Ok(());
+        }
+        if self.host.trim().is_empty() || self.username.trim().is_empty() {
+            return Err("Host and username are required".into());
+        }
+        if self.port == 0 {
+            return Err("Port must be from 1 to 65535".into());
         }
         if !(1..=3600).contains(&self.connect_timeout_seconds) {
             return Err("Connection timeout must be between 1 and 3600 seconds".into());
@@ -174,15 +266,12 @@ impl ProfileStore {
         if profile.id.trim().is_empty() {
             return Err("Connection profile ID is missing".to_owned());
         }
-        if profile.name.is_empty() || profile.host.is_empty() || profile.username.is_empty() {
-            return Err("Name, host, and username are required".to_owned());
-        }
-        if profile.port == 0 {
-            return Err("Port must be from 1 to 65535".to_owned());
+        if profile.name.is_empty() {
+            return Err("Connection name is required".to_owned());
         }
 
         let profile_id = profile.id.clone();
-        let password_to_save = if save_password {
+        let password_to_save = if save_password && profile.backend.uses_password() {
             password.filter(|password| !password.is_empty())
         } else {
             None
@@ -197,12 +286,10 @@ impl ProfileStore {
             }
 
             if let Some(existing) = profiles.iter().find(|existing| existing.id == profile.id) {
-                let same_endpoint = existing.host == profile.host
-                    && existing.port == profile.port
-                    && existing.username == profile.username
-                    && existing.socket_path == profile.socket_path;
-                profile.password_valid =
-                    password_to_save.is_some() || (same_endpoint && existing.password_valid);
+                profile.password_valid = password_to_save.is_some()
+                    || (profile.backend.uses_password()
+                        && existing.same_endpoint(&profile)
+                        && existing.password_valid);
             } else {
                 profile.password_valid = password_to_save.is_some();
             }
@@ -248,10 +335,13 @@ impl ProfileStore {
     pub fn delete_profile(&self, id: &str) -> Result<Vec<ConnectionProfile>, String> {
         self.with_lock(|| {
             let profiles = self.read_or_migrate_unlocked()?;
-            if !profiles.iter().any(|profile| profile.id == id) {
-                return Err("Connection profile not found".to_owned());
-            }
-            let previous_password = self.read_password(id)?;
+            let profile = profiles.iter().find(|profile| profile.id == id)
+                .ok_or("Connection profile not found")?;
+            let previous_password = if profile.backend.uses_password() {
+                self.read_password(id)?
+            } else {
+                None
+            };
             let updated = profiles
                 .iter()
                 .filter(|profile| profile.id != id)
@@ -259,7 +349,7 @@ impl ProfileStore {
                 .collect::<Vec<_>>();
             self.write_unlocked(&updated)?;
 
-            if let Err(delete_error) = self.delete_password(id) {
+            if profile.backend.uses_password() && let Err(delete_error) = self.delete_password(id) {
                 if let Err(rollback_error) = self.write_unlocked(&profiles) {
                     return Err(format!(
                         "{delete_error}; restoring the connection profile also failed: {rollback_error}"
@@ -284,7 +374,7 @@ impl ProfileStore {
                 .into_iter()
                 .find(|profile| profile.id == id)
                 .ok_or_else(|| "Connection profile not found".to_owned())?;
-            if profile.password_valid {
+            if profile.backend.uses_password() && profile.password_valid {
                 self.read_password(id)
             } else {
                 Ok(None)
@@ -569,6 +659,8 @@ mod tests {
     #[test]
     fn connection_profiles_never_serialize_passwords() {
         let profile = ConnectionProfile {
+            backend: DatabaseBackend::MySql,
+            sqlite_path: String::new(),
             id: "profile-id".to_owned(),
             name: "Local".to_owned(),
             host: "127.0.0.1".to_owned(),
@@ -601,6 +693,8 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let store = ProfileStore::new(directory.join("connections.json"));
         let profile = ConnectionProfile {
+            backend: DatabaseBackend::MySql,
+            sqlite_path: String::new(),
             id: "test-id".to_owned(),
             name: "Local".to_owned(),
             host: "localhost".to_owned(),
@@ -640,6 +734,8 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let store = ProfileStore::new(directory.join("connections.json"));
         let profile = ConnectionProfile {
+            backend: DatabaseBackend::MySql,
+            sqlite_path: String::new(),
             id: "profile-id".to_owned(),
             name: "Local".to_owned(),
             host: "127.0.0.1".to_owned(),
@@ -679,6 +775,25 @@ mod tests {
         let _ = fs::remove_file(&store.path);
         let _ = fs::remove_file(store.path.with_extension("lock"));
         let _ = fs::remove_dir(directory);
+    }
+
+    #[test]
+    fn changing_only_the_backend_invalidates_legacy_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(directory.path().join("connections.json"));
+        fs::write(
+            &store.path,
+            r#"[{"id":"p","name":"Local","host":"localhost","port":5432,"username":"user"}]"#,
+        )
+        .unwrap();
+        let mut profile = store.profile("p").unwrap();
+        assert_eq!(profile.backend, DatabaseBackend::MySql);
+        assert!(profile.password_valid);
+        profile.backend = DatabaseBackend::Postgres;
+        store.save_profile(profile, None, false).unwrap();
+        let saved = store.profile("p").unwrap();
+        assert_eq!(saved.backend, DatabaseBackend::Postgres);
+        assert!(!saved.password_valid);
     }
 
     #[test]

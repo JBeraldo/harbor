@@ -36,23 +36,7 @@ impl MySqlDriver {
     }
 }
 
-pub(super) fn connect_saved(
-    profiles: &ProfileStore,
-    profile: ConnectionProfile,
-    password: Option<String>,
-) -> Result<(DatabaseSession, ConnectionInfo), DatabaseError> {
-    let password = match password {
-        Some(password) => password,
-        None => profiles.get_password(&profile.id)?.ok_or_else(|| {
-            DatabaseError::Validation(
-                "No password is saved for this connection. Enter it in Connection Manager.".into(),
-            )
-        })?,
-    };
-    connect(profile, &password)
-}
-
-fn connect(
+pub(super) fn connect(
     profile: ConnectionProfile,
     password: &str,
 ) -> Result<(DatabaseSession, ConnectionInfo), DatabaseError> {
@@ -317,4 +301,19 @@ fn cancellation_sends_kill_over_an_independent_mysql_connection() {
     receive.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(job.finish().is_err());
     server.finish();
+}
+
+#[test]
+fn mysql_query_policy() {
+    let driver = MySqlDriver {
+        options: Arc::new(Opts::default()),
+        profile: None,
+    };
+    super::tests::check_query_policy(
+        &driver,
+        "SELECT 1",
+        "CREATE TABLE items (id INT)",
+        "SELECT 1; DROP TABLE items",
+    );
+    assert!(driver.streamable_query("SELECT 1").unwrap());
 }

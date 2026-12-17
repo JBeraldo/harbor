@@ -273,9 +273,8 @@ impl TableView {
                     grid.update(cx, |grid, cx| grid.set_data(data, window, cx));
                     grid.clone()
                 } else {
-                    let grid = cx.new(|cx| {
-                        Grid::new(data, !this.connection.session.read_only(), window, cx)
-                    });
+                    let grid =
+                        cx.new(|cx| Grid::new(data, this.connection.can_edit_rows(), window, cx));
                     cx.observe(&grid, |_, _, cx| cx.notify()).detach();
                     cx.subscribe_in(&grid, window, |this, _, event, window, cx| {
                         this.grid_event(event, window, cx)
@@ -530,6 +529,7 @@ impl TableView {
         let ddl = self.spec.ddl;
         let structure = self.schema.is_some();
         let data = !ddl && !structure;
+        let show_more = self.metadata.is_some() && self.connection.info.engine.is_mysql_family();
         let mode = |id, label: &'static str, icon, active| {
             action_icon(id, label, icon)
                 .selected(active)
@@ -630,7 +630,7 @@ impl TableView {
                     .when_some(self.busy, |bar, text| bar.child(hint(cx, text).flex_none())),
             )
             .when(data, |bar| {
-                bar.when(!self.connection.session.read_only(), |b| {
+                bar.when(self.connection.can_edit_rows(), |b| {
                     b.child(self.row_actions(cx))
                 })
                 .child(
@@ -639,8 +639,8 @@ impl TableView {
                         .on_click(cx.listener(|this, _, w, cx| this.refresh(w, cx))),
                 )
             })
-            .when(self.metadata.is_some(), |bar| bar.child(more))
-            .when(data || self.metadata.is_some(), |bar| {
+            .when(show_more, |bar| bar.child(more))
+            .when(data || show_more, |bar| {
                 bar.child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
             })
             .child(
@@ -711,7 +711,7 @@ impl TableView {
                             this.load(spec, 0, true, w, cx);
                         }))))
             })
-            .when(self.data.as_ref().is_some_and(|d| d.primary_key_columns.is_empty()), |v| {
+            .when(self.connection.can_edit_rows() && self.data.as_ref().is_some_and(|d| d.primary_key_columns.is_empty()), |v| {
                 v.child(hint(cx, "No primary key. Existing rows are read-only. New rows can still be inserted."))
             })
             .when(self.dirty(), |v| v.child(self.pending_inserts(cx)))

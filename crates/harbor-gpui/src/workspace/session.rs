@@ -54,6 +54,8 @@ impl Document {
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Session {
     pub profile_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_target: Option<String>,
     pub active: String,
     pub documents: Vec<Document>,
     pub tab_order: Vec<String>,
@@ -66,6 +68,16 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub fn matches_connection(&self, connection: &crate::Connection) -> bool {
+        // Older snapshots predate SQLite. A profile ID alone cannot distinguish
+        // files that expose the same main.table names.
+        self.profile_id == connection.profile_id
+            && match &self.table_target {
+                Some(target) => *target == connection.session.recovery_target(),
+                None => connection.info.engine != harbor_core::connection::DatabaseEngine::Sqlite,
+            }
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         let data = fs::read(path).map_err(|e| e.to_string())?;
         let mut state: Self = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
@@ -134,5 +146,40 @@ mod tests {
         assert_eq!(restored.layout.height, 160.);
         assert_eq!(restored.tables.len(), 1);
         assert_eq!(restored.tables[0].1.filter, "id > 3");
+    }
+
+    #[test]
+    fn sqlite_table_tabs_are_scoped_to_the_original_file() {
+        use harbor_core::{
+            profiles::{ConnectionProfile, ProfileStore},
+            session::DatabaseSession,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path().join("profiles.json"));
+        let connect = |file: &str| {
+            let path = dir.path().join(file);
+            let profile = ConnectionProfile::sqlite(
+                "id".into(),
+                "Test".into(),
+                path.to_str().unwrap().into(),
+            );
+            store.save_profile(profile, None, false).unwrap();
+            let (session, info) = DatabaseSession::connect(&store, "id", None).unwrap();
+            crate::Connection {
+                profile_id: "id".into(),
+                database: info.selected_database.clone(),
+                session: session.into(),
+                info: info.into(),
+            }
+        };
+        let first = connect("a.db");
+        let mut snapshot = Session {
+            profile_id: first.profile_id.clone(),
+            ..Default::default()
+        };
+        assert!(!snapshot.matches_connection(&first));
+        snapshot.table_target = Some(first.session.recovery_target());
+        assert!(snapshot.matches_connection(&connect("a.db")));
+        assert!(!snapshot.matches_connection(&connect("b.db")));
     }
 }

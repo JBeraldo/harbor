@@ -1,6 +1,8 @@
 //! A driver owns connection configuration. A connection owns live transaction state.
 //! Dispatch once per operation so protocol rows stay inside the adapter.
 mod mysql;
+mod postgres;
+mod sqlite;
 #[cfg(test)]
 mod tests;
 
@@ -8,7 +10,7 @@ use crate::{
     connection::ConnectionInfo,
     database::{ChangePreview, QueryBatch, TableChangeRequest, TablePageQuery},
     error::DatabaseError,
-    profiles::ProfileStore,
+    profiles::{DatabaseBackend, ProfileStore},
     query::control::Interrupt,
     session::{
         BackupOptions, CompletionSchema, DatabaseSession, ExplorerCatalog, TablePage,
@@ -22,15 +24,29 @@ use crate::{
 };
 use std::{collections::BTreeMap, fs::File, path::Path, sync::atomic::AtomicBool, time::Duration};
 
-/// Existing saved profiles describe a MySQL-family endpoint. Dispatch here
-/// before asking for any credentials when adding other profile types.
+/// Select a protocol before asking for any credentials.
 pub(crate) fn connect(
     profiles: &ProfileStore,
     profile_id: &str,
     password: Option<String>,
 ) -> Result<(DatabaseSession, ConnectionInfo), DatabaseError> {
     let profile = profiles.profile(profile_id)?;
-    mysql::connect_saved(profiles, profile, password)
+    profile
+        .validate_connection_settings()
+        .map_err(DatabaseError::Validation)?;
+    let password = || match password {
+        Some(password) => Ok(password),
+        None => profiles.get_password(profile_id)?.ok_or_else(|| {
+            DatabaseError::Validation(
+                "No password is saved for this connection. Enter it in Connection Manager.".into(),
+            )
+        }),
+    };
+    match profile.backend {
+        DatabaseBackend::Sqlite => sqlite::connect(profile),
+        DatabaseBackend::MySql => mysql::connect(profile, &password()?),
+        DatabaseBackend::Postgres => postgres::connect(profile, &password()?),
+    }
 }
 
 /// A database and a schema can be distinct. A local file belongs to the

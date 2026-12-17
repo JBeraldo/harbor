@@ -10,6 +10,10 @@ pub enum DatabaseError {
     Transaction(&'static str),
     #[error(transparent)]
     MySql(#[from] mysql::Error),
+    #[error("SQLite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("PostgreSQL: {}", postgres_message(.0))]
+    Postgres(#[from] tokio_postgres::Error),
     #[error("This database driver does not support {0}")]
     Unsupported(&'static str),
     #[error("Database connection lock is unavailable")]
@@ -49,5 +53,16 @@ impl From<&str> for DatabaseError {
 impl serde::Serialize for DatabaseError {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
+    }
+}
+
+fn postgres_message(error: &tokio_postgres::Error) -> String {
+    use std::error::Error;
+    if let Some(db) = error.as_db_error() {
+        return format!("{} ({})", db.message(), db.code().code());
+    }
+    match error.source() {
+        Some(source) => format!("{error}: {source}"),
+        None => error.to_string(),
     }
 }

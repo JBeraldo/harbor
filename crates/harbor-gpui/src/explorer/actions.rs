@@ -79,6 +79,9 @@ pub(super) fn menu(
     let Some(engine) = engine else {
         return menu;
     };
+    if !engine.is_mysql_family() {
+        return menu;
+    }
     if alter::available(&object) {
         let target = object.clone();
         menu = menu.item(
@@ -123,6 +126,9 @@ impl Explorer {
         let Some(connection) = self.connection.as_ref().cloned() else {
             return;
         };
+        if !connection.info.engine.is_mysql_family() || connection.session.read_only() {
+            return;
+        }
         self.selecting = true;
         cx.emit(Event::ActivityChanged);
         let title = "Execute this statement?";

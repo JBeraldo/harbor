@@ -17,15 +17,20 @@ pub(crate) use mutations::{
 pub(crate) use pagination::{read_table_page, table_select};
 #[cfg(test)]
 pub(crate) use results::run_query_batch;
-pub(crate) use results::run_with_budget;
-pub(crate) use values::{display_value, hash_row, is_binary_column};
+pub(crate) use results::{
+    LimitedExport, MAX_QUERY_EXPORT_BYTES, MAX_QUERY_RESULTS, PREVIEW_ROW_OVERHEAD, run_with_budget,
+};
+pub(crate) use values::{
+    MAX_BINARY_BYTES, MAX_CELL_CHARS, display_value, format_binary, hash_row, is_binary_column,
+    truncate_chars,
+};
 #[cfg(test)]
 pub(crate) use {mutations::apply_table_changes, pagination::filter_table_page};
 
 use crate::{error::DatabaseError, sql::quote_identifier};
 use mysql::{Conn, Row, prelude::Queryable};
 
-const MAX_RESULT_ROWS: usize = 500;
+pub(crate) const MAX_RESULT_ROWS: usize = 500;
 
 pub(crate) fn select_database(
     connection: &mut Conn,

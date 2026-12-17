@@ -198,7 +198,14 @@ impl Explorer {
             let mut profiles = store.list()?;
             profiles.sort_by_key(|profile| profile.id != preferred);
             for profile in profiles {
-                if store.has_password(&profile.id)? {
+                // Only an explicit Connect should create a missing SQLite file.
+                let available = if profile.backend.uses_password() {
+                    store.has_password(&profile.id)?
+                } else {
+                    profile.sqlite_path == ":memory:"
+                        || std::path::Path::new(&profile.sqlite_path).is_file()
+                };
+                if available {
                     return Ok(Some(profile.id));
                 }
             }
@@ -307,7 +314,9 @@ impl Explorer {
     }
 
     pub fn select_database(&mut self, database: String, _: &mut Window, cx: &mut Context<Self>) {
-        self.load(database, true, cx);
+        if !self.postgres() {
+            self.load(database, true, cx);
+        }
     }
 
     fn load(&mut self, db: String, select: bool, cx: &mut Context<Self>) {
@@ -431,6 +440,12 @@ impl Explorer {
         cx.notify();
     }
 
+    fn postgres(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|c| c.info.engine == DatabaseEngine::Postgres)
+    }
+
     fn diagram(
         &self,
         db: String,
@@ -444,11 +459,23 @@ impl Explorer {
         let Some(connection) = self.connection.as_ref().cloned() else {
             return;
         };
-        diagram::open(connection, db, table, window, cx);
+        if !self.postgres() {
+            diagram::open(connection, db, table, window, cx);
+        }
     }
 
     fn table(&mut self, database: String, table: String, ddl: bool, cx: &mut Context<Self>) {
         if self.locked || self.selecting {
+            return;
+        }
+        if self.postgres() {
+            if let Some(schema) = self
+                .catalogs
+                .get(&database)
+                .and_then(|c| c.objects.schema.as_deref())
+            {
+                cx.emit(Event::NewConsole(postgres_select(schema, &table)));
+            }
             return;
         }
         self.selected = Some((database.clone(), table.clone()));
@@ -519,8 +546,44 @@ fn chevron(show: bool) -> gpui_kit::component::Icon {
 
 use harbor_core::{connection::DatabaseEngine, sql::quote_identifier as quote_ident};
 
+fn definition_sql(engine: Option<DatabaseEngine>, db: &str, kind: &str, name: &str) -> String {
+    if engine == Some(DatabaseEngine::Sqlite) {
+        // Only triggers are opened as SQL from SQLite's object groups.
+        return format!(
+            "SELECT sql FROM main.sqlite_schema WHERE type = 'trigger' AND name = '{}';",
+            name.replace('\'', "''")
+        );
+    }
+    format!(
+        "SHOW CREATE {kind} {}.{};",
+        quote_ident(db),
+        quote_ident(name)
+    )
+}
+
+#[test]
+fn sqlite_trigger_names_are_sql_literals() {
+    assert_eq!(
+        definition_sql(Some(DatabaseEngine::Sqlite), "main", "TRIGGER", "a'b;"),
+        "SELECT sql FROM main.sqlite_schema WHERE type = 'trigger' AND name = 'a''b;';"
+    );
+}
+
+fn postgres_select(schema: &str, relation: &str) -> String {
+    let quote = |identifier: &str| format!("\"{}\"", identifier.replace('"', "\"\""));
+    format!("SELECT * FROM {}.{};", quote(schema), quote(relation))
+}
+
+#[test]
+fn postgres_select_quotes_schema_and_relation() {
+    assert_eq!(
+        postgres_select("odd.schema", "a\"b"),
+        "SELECT * FROM \"odd.schema\".\"a\"\"b\";"
+    );
+}
+
 impl Explorer {
-    fn table_row(&self, db: &str, name: &str, cx: &Context<Self>) -> impl IntoElement {
+    fn table_row(&self, db: &str, name: &str, view: bool, cx: &Context<Self>) -> impl IntoElement {
         let pair = (db.to_owned(), name.to_owned());
         let selected = self.selected.as_ref() == Some(&pair);
         let clicked = pair.clone();
@@ -534,6 +597,7 @@ impl Explorer {
                 .as_ref()
                 .is_some_and(|c| c.session.read_only());
         let engine = self.connection.as_ref().map(|c| c.info.engine);
+        let postgres = self.postgres();
         let catalog = &self.catalogs[db];
         let expanded = catalog.expanded_tables.contains(name);
         let toggle = pair.clone();
@@ -578,28 +642,50 @@ impl Explorer {
             }))
             .context_menu(move |menu, _, _| {
                 let data = pair.clone();
+                if postgres {
+                    return menu.item(
+                        item(&owner, "Open SELECT in SQL console", move |this, _, cx| {
+                            this.table(data.0.clone(), data.1.clone(), false, cx)
+                        })
+                        .disabled(busy),
+                    );
+                }
                 let ddl = pair.clone();
                 let diagram = pair.clone();
                 let object = actions::Object::Table(pair.0.clone(), pair.1.clone());
                 let menu = menu.item(
-                    item(&owner, "Open table data", move |this, _, cx| {
-                        this.table(data.0.clone(), data.1.clone(), false, cx)
-                    })
+                    item(
+                        &owner,
+                        if view {
+                            "Open view data"
+                        } else {
+                            "Open table data"
+                        },
+                        move |this, _, cx| this.table(data.0.clone(), data.1.clone(), false, cx),
+                    )
                     .disabled(busy),
                 );
                 actions::menu(menu, &owner, object, mutation_busy, engine)
                     .item(
-                        item(&owner, "View table definition", move |this, _, cx| {
-                            this.table(ddl.0.clone(), ddl.1.clone(), true, cx)
-                        })
+                        item(
+                            &owner,
+                            if view {
+                                "Show view definition"
+                            } else {
+                                "View table definition"
+                            },
+                            move |this, _, cx| this.table(ddl.0.clone(), ddl.1.clone(), true, cx),
+                        )
                         .disabled(busy),
                     )
-                    .item(
-                        item(&owner, "View table diagram", move |this, w, cx| {
-                            this.diagram(diagram.0.clone(), Some(diagram.1.clone()), w, cx)
-                        })
-                        .disabled(busy),
-                    )
+                    .when(!view, |menu| {
+                        menu.item(
+                            item(&owner, "View table diagram", move |this, w, cx| {
+                                this.diagram(diagram.0.clone(), Some(diagram.1.clone()), w, cx)
+                            })
+                            .disabled(busy),
+                        )
+                    })
             });
         let mut group = v_flex().w_full().child(base);
         if expanded {
@@ -627,25 +713,28 @@ impl Explorer {
                 .get(name)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
+            group = group.child(
+                self.table_group(
+                    db,
+                    name,
+                    "Columns",
+                    columns
+                        .iter()
+                        .map(|(n, t)| {
+                            (
+                                format!("{n}  {t}"),
+                                None,
+                                actions::Object::Column(db.into(), name.into(), n.clone()),
+                            )
+                        })
+                        .collect(),
+                    cx,
+                ),
+            );
+            if postgres {
+                return group;
+            }
             group = group
-                .child(
-                    self.table_group(
-                        db,
-                        name,
-                        "Columns",
-                        columns
-                            .iter()
-                            .map(|(n, t)| {
-                                (
-                                    format!("{n}  {t}"),
-                                    None,
-                                    actions::Object::Column(db.into(), name.into(), n.clone()),
-                                )
-                            })
-                            .collect(),
-                        cx,
-                    ),
-                )
                 .child(
                     self.table_group(
                         db,
@@ -697,11 +786,7 @@ impl Explorer {
                             .map(|n| {
                                 (
                                     n.clone(),
-                                    Some(format!(
-                                        "SHOW CREATE TRIGGER {}.{};",
-                                        quote_ident(db),
-                                        quote_ident(n)
-                                    )),
+                                    Some(definition_sql(engine, db, "TRIGGER", n)),
                                     actions::Object::Trigger(db.into(), n.clone()),
                                 )
                             })
@@ -819,6 +904,7 @@ impl Explorer {
                 .as_ref()
                 .is_some_and(|c| c.session.read_only());
         let engine = self.connection.as_ref().map(|c| c.info.engine);
+        let postgres = self.postgres();
         let key = db.to_owned();
         let select = db.to_owned();
         let context = db.to_owned();
@@ -847,7 +933,11 @@ impl Explorer {
                         r.child(div().text_xs().text_color(cx.theme().success).child("SQL"))
                     })
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        this.select_database(select.clone(), w, cx)
+                        if postgres {
+                            this.toggle(&select, cx);
+                        } else {
+                            this.select_database(select.clone(), w, cx);
+                        }
                     }))
                     .context_menu(move |menu, _, _| {
                         let toggle = context.clone();
@@ -856,17 +946,19 @@ impl Explorer {
                         let chart = context.clone();
                         let backup = context.clone();
                         let object = actions::Object::Database(context.clone());
-                        let menu = menu
-                            .item(item(
-                                &owner,
-                                if expanded {
-                                    "Collapse database"
-                                } else {
-                                    "Expand database"
-                                },
-                                move |this, _, cx| this.toggle(&toggle, cx),
-                            ))
-                            .item(
+                        let menu = menu.item(item(
+                            &owner,
+                            if expanded {
+                                "Collapse database"
+                            } else {
+                                "Expand database"
+                            },
+                            move |this, _, cx| this.toggle(&toggle, cx),
+                        ));
+                        let menu = if postgres {
+                            menu
+                        } else {
+                            menu.item(
                                 item(&owner, "Use database for SQL", move |this, w, cx| {
                                     this.select_database(select.clone(), w, cx)
                                 })
@@ -878,18 +970,24 @@ impl Explorer {
                                 })
                                 .disabled(busy),
                             )
-                            .item(
-                                item(&owner, "Back up database…", move |_, _, cx| {
-                                    cx.emit(Event::BackupDatabase(backup.clone()))
-                                })
-                                .disabled(busy),
+                            .when(
+                                engine.is_some_and(DatabaseEngine::is_mysql_family),
+                                |menu| {
+                                    menu.item(
+                                        item(&owner, "Back up database…", move |_, _, cx| {
+                                            cx.emit(Event::BackupDatabase(backup.clone()))
+                                        })
+                                        .disabled(busy),
+                                    )
+                                },
                             )
-                            .item(
-                                item(&owner, "Refresh database objects", move |this, _, cx| {
-                                    this.load(refresh.clone(), false, cx)
-                                })
-                                .disabled(busy),
-                            );
+                        };
+                        let menu = menu.item(
+                            item(&owner, "Refresh database objects", move |this, _, cx| {
+                                this.load(refresh.clone(), false, cx)
+                            })
+                            .disabled(busy),
+                        );
                         actions::menu(menu, &owner, object, mutation_busy, engine)
                     }),
             );
@@ -926,6 +1024,14 @@ impl Explorer {
                 )
                 .child(reload);
         }
+        let group = group.when_some(catalog.objects.schema.as_ref(), |group, schema| {
+            group.child(
+                div()
+                    .pl_8()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(schema.clone()),
+            )
+        });
         let opened = !catalog.collapsed_folder || !filter.is_empty();
         let folder = db.to_owned();
         let group = group.child(
@@ -940,7 +1046,13 @@ impl Explorer {
                     }
                 })),
         );
-        let all = filter.is_empty() || db.to_lowercase().contains(filter);
+        let all = filter.is_empty()
+            || db.to_lowercase().contains(filter)
+            || catalog
+                .objects
+                .schema
+                .as_ref()
+                .is_some_and(|schema| schema.to_lowercase().contains(filter));
         let limit = 200 + catalog.extra;
         let tables = catalog
             .objects
@@ -952,7 +1064,12 @@ impl Explorer {
         let more = db.to_owned();
         let group = group
             .when(opened, |group| {
-                group.children(tables.iter().take(limit).map(|t| self.table_row(db, t, cx)))
+                group.children(
+                    tables
+                        .iter()
+                        .take(limit)
+                        .map(|t| self.table_row(db, t, false, cx)),
+                )
             })
             .when(opened && tables.is_empty(), |group| {
                 group.child(
@@ -990,9 +1107,10 @@ impl Explorer {
             .flatten()
             .cloned()
             .collect();
+        let mysql = engine.is_some_and(DatabaseEngine::is_mysql_family);
         let view_owner = cx.weak_entity();
         let view_db = db.to_owned();
-        group
+        let group = group
             .child(
                 row(cx, SharedString::from(format!("views:{db}")), 2.)
                     .child(chevron(views_opened))
@@ -1005,7 +1123,15 @@ impl Explorer {
                         }
                     })),
             )
-            .when(views_opened, |group| {
+            .when(views_opened && !mysql, |group| {
+                group.children(
+                    views
+                        .iter()
+                        .take(limit)
+                        .map(|name| self.table_row(db, name, true, cx)),
+                )
+            })
+            .when(views_opened && mysql, |group| {
                 group.children(views.iter().take(limit).map(|name| {
                     let sql = format!("SELECT * FROM {}.{};", quote_ident(db), quote_ident(name));
                     let object = actions::Object::View(view_db.clone(), (*name).clone());
@@ -1042,8 +1168,16 @@ impl Explorer {
                             }
                         })),
                 )
-            })
-            .child(self.object_group(db, "Triggers", "TRIGGER", &triggers, filter, cx))
+            });
+        if postgres {
+            return group;
+        }
+        let group =
+            group.child(self.object_group(db, "Triggers", "TRIGGER", &triggers, filter, cx));
+        if !mysql {
+            return group;
+        }
+        group
             .child(self.object_group(
                 db,
                 "Functions",
@@ -1128,11 +1262,7 @@ impl Explorer {
                                 }
                                 _ => actions::Object::Event(db.to_owned(), name.clone()),
                             };
-                            let sql = format!(
-                                "SHOW CREATE {kind} {}.{};",
-                                quote_ident(db),
-                                quote_ident(name)
-                            );
+                            let sql = definition_sql(engine, db, kind, name);
                             row(
                                 cx,
                                 SharedString::from(format!("object:{db:?}:{kind}:{name:?}")),
@@ -1246,14 +1376,18 @@ impl Explorer {
                     || db.to_lowercase().contains(&filter)
                     || self.catalogs.get(*db).is_some_and(|c| {
                         c.objects
-                            .tables
-                            .iter()
-                            .chain(&c.objects.views)
-                            .chain(&c.objects.functions)
-                            .chain(&c.objects.procedures)
-                            .chain(&c.objects.events)
-                            .chain(c.objects.triggers.values().flatten())
-                            .any(|t| t.to_lowercase().contains(&filter))
+                            .schema
+                            .as_ref()
+                            .is_some_and(|schema| schema.to_lowercase().contains(&filter))
+                            || c.objects
+                                .tables
+                                .iter()
+                                .chain(&c.objects.views)
+                                .chain(&c.objects.functions)
+                                .chain(&c.objects.procedures)
+                                .chain(&c.objects.events)
+                                .chain(c.objects.triggers.values().flatten())
+                                .any(|t| t.to_lowercase().contains(&filter))
                     })
             })
             .collect::<Vec<_>>();

@@ -51,6 +51,16 @@ async fn open_table(
         session: Arc::new(DatabaseSession::from_options(options.clone()).unwrap()),
         database: Some(database.clone()),
     };
+    let (handle, view) = mount_table(cx, connection, table.clone()).await;
+    (handle, view, options, table)
+}
+
+async fn mount_table(
+    cx: &mut TestAppContext,
+    connection: Connection,
+    table: String,
+) -> (gpui::AnyWindowHandle, Entity<TableView>) {
+    let database = connection.database.clone().unwrap();
     cx.update(crate::init);
     let mut view = None;
     let handle = cx.add_window(|window, cx| {
@@ -59,7 +69,7 @@ async fn open_table(
                 TableSpec {
                     database,
                     page_size: 50,
-                    table: table.clone(),
+                    table,
                     ..Default::default()
                 },
                 connection,
@@ -75,7 +85,59 @@ async fn open_table(
         view.read(cx).data.is_some() || !view.read(cx).error.is_empty()
     })
     .await;
-    (handle.into(), view, options, table)
+    (handle.into(), view)
+}
+
+#[gpui_kit::test]
+async fn sqlite_browses_and_sorts_without_mysql_actions(cx: &mut TestAppContext) {
+    use harbor_core::profiles::{ConnectionProfile, ProfileStore};
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::new(dir.path().join("profiles.json"));
+    let profile = ConnectionProfile::sqlite("local".into(), "Local".into(), ":memory:".into());
+    store.save_profile(profile, None, false).unwrap();
+    let (session, info) = DatabaseSession::connect(&store, "local", None).unwrap();
+    let session = Arc::new(session);
+    let setup = session
+        .begin_query("setup".into())
+        .unwrap()
+        .execute(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT);
+                  INSERT INTO items VALUES (1, 'b'), (2, 'a');",
+        )
+        .unwrap();
+    assert!(setup.batch.error.is_none(), "{:?}", setup.batch.error);
+    let connection = Connection {
+        profile_id: "local".into(),
+        database: info.selected_database.clone(),
+        info: Arc::new(info),
+        session,
+    };
+    let (handle, view) = mount_table(cx, connection, "items".into()).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).error.is_empty(), "{}", view.read(cx).error);
+        assert!(window.try_find("add-row").is_none());
+        assert!(window.try_find("table-more").is_none());
+        window.click(("col-header", 1usize), cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+        !view.read(cx).busy()
+    })
+    .await;
+    cx.update(|cx| {
+        let table = view.read(cx);
+        assert_eq!(table.spec.sort_column.as_deref(), Some("name"));
+        assert_eq!(table.data.as_ref().unwrap().rows[0][1], "a");
+    });
+    click_actions(cx, handle, &view, &["structure", "Indexes"]).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("schema-add").is_none());
+        assert!(window.try_find("Options").is_none());
+    })
+    .unwrap();
+    click_actions(cx, handle, &view, &["ddl", "data"]).await;
 }
 
 async fn click_actions(

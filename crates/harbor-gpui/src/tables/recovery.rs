@@ -50,7 +50,7 @@ impl TableView {
             .child(hint(cx, "Recovered table changes. Check for prior commits.").flex_1())
             .child(
                 btn("review-recovered", "Review changes")
-                    .disabled(busy || self.connection.session.read_only())
+                    .disabled(busy || !self.connection.can_edit_rows())
                     .on_click(cx.listener(|this, _, w, cx| this.review(w, cx))),
             )
             .child(

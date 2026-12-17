@@ -8,6 +8,19 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
+async fn choose_save_path(default_path: Option<&Path>, name: &str) -> Option<std::path::PathBuf> {
+    let mut dialog = rfd::AsyncFileDialog::new().add_filter("SQL", &["sql"]);
+    if let Some(path) = default_path {
+        if let Some(parent) = path.parent() {
+            dialog = dialog.set_directory(parent);
+        }
+        dialog = dialog.set_file_name(file_name(path));
+    } else {
+        dialog = dialog.set_file_name(name);
+    }
+    dialog.save_file().await.map(|f| f.path().to_path_buf())
+}
+
 impl Workspace {
     pub(super) fn open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.file_busy || !self.may_switch(cx) {
@@ -74,41 +87,64 @@ impl Workspace {
         let name = doc.name.clone();
         let id = doc.id.clone();
         let default_path = doc.path.clone();
+        let baseline = doc.saved.clone();
         let current = if save_as { None } else { default_path.clone() };
         self.file_busy = true;
         self.sync_controls(cx);
         cx.notify();
         cx.spawn_in(window, async move |owner, cx| {
-            let target = if current.is_some() {
+            let mut target = if current.is_some() {
                 current
             } else {
-                let mut dialog = rfd::AsyncFileDialog::new().add_filter("SQL", &["sql"]);
-                if let Some(path) = default_path.as_deref() {
-                    if let Some(parent) = path.parent() {
-                        dialog = dialog.set_directory(parent);
+                choose_save_path(default_path.as_deref(), &name).await
+            };
+            let mut result = None;
+            while let Some(path) = target.take() {
+                if default_path.as_ref() == Some(&path) {
+                    let check_path = path.clone();
+                    let expected = baseline.clone();
+                    let changed = cx.background_spawn(async move {
+                        match std::fs::read(&check_path) {
+                            Ok(bytes) => Ok(bytes != expected.as_bytes()),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                            Err(error) => Err(error),
+                        }
+                    }).await;
+                    match changed {
+                        Err(error) => { result = Some(Err(error)); break; }
+                        Ok(true) => {
+                            let answer = owner.update_in(cx, |_, window, cx| {
+                                window.prompt(
+                                    PromptLevel::Warning,
+                                    "SQL file changed outside Harbor",
+                                    Some("The file was changed or removed since it was opened or last saved."),
+                                    &["Cancel", "Save a Copy", "Overwrite"],
+                                    cx,
+                                )
+                            });
+                            match answer {
+                                Ok(answer) => match answer.await {
+                                    Ok(1) => {
+                                        target = choose_save_path(default_path.as_deref(), &name).await;
+                                        continue;
+                                    }
+                                    Ok(2) => {}
+                                    _ => break,
+                                },
+                                Err(_) => break,
+                            }
+                        }
+                        Ok(false) => {}
                     }
-                    dialog = dialog.set_file_name(file_name(path));
-                } else {
-                    dialog = dialog.set_file_name(name);
                 }
-                dialog.save_file().await.map(|f| f.path().to_path_buf())
-            };
-            let snapshot = target.as_ref().and_then(|_| {
-                owner
-                    .update_in(cx, |this, _, cx| this.sql_snapshot(&id, cx))
-                    .ok()
-                    .flatten()
-            });
-            let result = if let (Some(path), Some(snapshot)) = (target, snapshot) {
-                Some(
-                    cx.background_spawn(async move {
+                let snapshot = owner.update_in(cx, |this, _, cx| this.sql_snapshot(&id, cx)).ok().flatten();
+                if let Some(snapshot) = snapshot {
+                    result = Some(cx.background_spawn(async move {
                         std::fs::write(&path, &snapshot).map(|()| (path, snapshot))
-                    })
-                    .await,
-                )
-            } else {
-                None
-            };
+                    }).await);
+                }
+                break;
+            }
             let _ = owner.update_in(cx, |this, _, cx| {
                 this.file_busy = false;
                 this.sync_controls(cx);
@@ -205,6 +241,7 @@ mod tests {
                     panic!("expected console")
                 };
                 doc.path = Some(path.clone());
+                doc.saved = "old".into();
                 view.read(cx)
                     .editor
                     .clone()

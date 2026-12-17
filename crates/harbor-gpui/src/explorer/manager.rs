@@ -1,9 +1,13 @@
 use super::*;
-use gpui_kit::component::input::{Textarea, TextareaState};
-use harbor_core::profiles::{ConnectionProfile, TlsMode};
+use gpui_kit::component::{
+    Selectable,
+    input::{Textarea, TextareaState},
+};
+use harbor_core::profiles::{ConnectionProfile, DatabaseBackend, TlsMode};
 use std::collections::BTreeMap;
 
 const NAME: &str = "Connection name";
+const SQLITE_PATH: &str = "SQLite database path";
 const HOST: &str = "Host";
 const PORT: &str = "Port";
 const USER: &str = "Username";
@@ -14,6 +18,7 @@ const QUERY: &str = "Query timeout (seconds)";
 const TIMEOUT: &str = "Connection timeout (seconds)";
 const WRITE: &str = "Write timeout (seconds)";
 const SOCKET: &str = "Unix socket path";
+const INIT: &str = "Session initialization SQL";
 const CERT: &str = "Client certificate path";
 const KEY: &str = "Client private key path";
 const KEEPALIVE: &str = "TCP keepalive (seconds)";
@@ -21,6 +26,7 @@ const DEV_PASSWORDS: bool = cfg!(all(debug_assertions, target_os = "macos"));
 
 #[derive(PartialEq)]
 struct Fields {
+    backend: DatabaseBackend,
     text: BTreeMap<&'static str, String>,
     init_sql: String,
     tls: bool,
@@ -38,6 +44,7 @@ impl Fields {
     fn from_profile(profile: Option<&ConnectionProfile>) -> Self {
         let mut text = BTreeMap::from([
             (NAME, String::new()),
+            (SQLITE_PATH, String::new()),
             (HOST, "127.0.0.1".into()),
             (PORT, "3306".into()),
             (USER, "root".into()),
@@ -55,6 +62,7 @@ impl Fields {
         if let Some(p) = profile {
             text.extend([
                 (NAME, p.name.clone()),
+                (SQLITE_PATH, p.sqlite_path.clone()),
                 (HOST, p.host.clone()),
                 (PORT, p.port.to_string()),
                 (USER, p.username.clone()),
@@ -70,6 +78,7 @@ impl Fields {
             ]);
         }
         Self {
+            backend: profile.map(|p| p.backend).unwrap_or_default(),
             text,
             init_sql: profile.map_or(String::new(), |p| p.init_sql.clone()),
             tls: profile.is_none_or(|p| p.tls_mode == TlsMode::Required),
@@ -86,8 +95,41 @@ impl Fields {
         has_pass: bool,
     ) -> Result<ConnectionProfile, (&'static str, String)> {
         let val = |label| self.text[label].trim().to_owned();
+        let seconds = |key| {
+            val(key)
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (1..=3600).contains(n))
+                .ok_or_else(|| (key, "Enter a value from 1 to 3600 seconds.".to_string()))
+        };
+        if val(NAME).is_empty() {
+            return Err((NAME, "Enter a connection name.".into()));
+        }
+        let validation_error = |message: String| {
+            let field = if message.contains("startup SQL") {
+                INIT
+            } else if self.backend == DatabaseBackend::Sqlite {
+                SQLITE_PATH
+            } else if message.contains("certificate") {
+                CERT
+            } else {
+                HOST
+            };
+            (field, message)
+        };
+        if self.backend == DatabaseBackend::Sqlite {
+            let mut profile =
+                ConnectionProfile::sqlite(id.into(), val(NAME), self.text[SQLITE_PATH].clone());
+            profile.query_timeout_seconds = seconds(QUERY)?;
+            profile.production = self.production;
+            profile.read_only = self.read_only;
+            profile.init_sql = self.init_sql.trim().into();
+            profile
+                .validate_connection_settings()
+                .map_err(validation_error)?;
+            return Ok(profile);
+        }
         for (key, message) in [
-            (NAME, "Enter a connection name."),
             (HOST, "Enter a host name or IP address."),
             (USER, "Enter a username."),
         ] {
@@ -100,13 +142,6 @@ impl Fields {
             .ok()
             .filter(|p| *p > 0)
             .ok_or_else(|| (PORT, "Enter a port from 1 to 65535.".to_string()))?;
-        let seconds = |key| {
-            val(key)
-                .parse::<u64>()
-                .ok()
-                .filter(|n| (1..=3600).contains(n))
-                .ok_or_else(|| (key, "Enter a value from 1 to 3600 seconds.".to_string()))
-        };
         let optional_seconds = |key| (!val(key).is_empty()).then(|| seconds(key)).transpose();
         if val(CERT).is_empty() != val(KEY).is_empty() {
             return Err((
@@ -118,12 +153,14 @@ impl Fields {
             return Err((PASSWORD, "Enter a password to save it.".into()));
         }
         let profile = ConnectionProfile {
+            backend: self.backend,
             id: id.to_owned(),
             name: val(NAME),
             host: val(HOST),
             port,
             username: val(USER),
             database: val(DATABASE),
+            sqlite_path: String::new(),
             tls_mode: if self.tls {
                 TlsMode::Required
             } else {
@@ -132,7 +169,11 @@ impl Fields {
             tls_ca_path: if self.tls { val(CA) } else { String::new() },
             query_timeout_seconds: seconds(QUERY)?,
             connect_timeout_seconds: seconds(TIMEOUT)?,
-            write_timeout_seconds: optional_seconds(WRITE)?,
+            write_timeout_seconds: if self.backend == DatabaseBackend::MySql {
+                optional_seconds(WRITE)?
+            } else {
+                None
+            },
             socket_path: val(SOCKET),
             tls_client_cert_path: val(CERT),
             tls_client_key_path: val(KEY),
@@ -143,16 +184,9 @@ impl Fields {
             init_sql: self.init_sql.trim().into(),
             password_valid: false,
         };
-        profile.validate_connection_settings().map_err(|msg| {
-            (
-                if msg.contains("certificate") {
-                    CERT
-                } else {
-                    HOST
-                },
-                msg,
-            )
-        })?;
+        profile
+            .validate_connection_settings()
+            .map_err(validation_error)?;
         Ok(profile)
     }
 }
@@ -173,6 +207,7 @@ pub(super) struct Manager {
     inputs: BTreeMap<&'static str, Entity<InputState>>,
     init: Entity<TextareaState>,
     baseline: Fields,
+    backend: DatabaseBackend,
     tls: bool,
     production: bool,
     read_only: bool,
@@ -237,6 +272,7 @@ impl Manager {
             profiles: vec![],
             inputs,
             init,
+            backend: baseline.backend,
             baseline,
             id: uuid::Uuid::new_v4().to_string(),
             tls: true,
@@ -258,6 +294,7 @@ impl Manager {
 
     fn fields(&self, cx: &App) -> Fields {
         Fields {
+            backend: self.backend,
             text: self
                 .inputs
                 .iter()
@@ -282,6 +319,7 @@ impl Manager {
         let profile = index.and_then(|i| self.profiles.get(i));
         self.id = profile.map_or_else(|| uuid::Uuid::new_v4().to_string(), |p| p.id.clone());
         self.baseline = Fields::from_profile(profile);
+        self.backend = self.baseline.backend;
         self.save_pass = false;
         self.saved_pass = false;
         self.production = self.baseline.production;
@@ -298,7 +336,7 @@ impl Manager {
         self.init.update(cx, |input, cx| {
             input.set_value(self.baseline.init_sql.clone(), window, cx)
         });
-        self.checking = profile.is_some();
+        self.checking = profile.is_some() && self.backend.uses_password();
         if self.checking {
             let token = self.generation;
             let store = self.store.clone();
@@ -483,12 +521,21 @@ impl Manager {
                 self.invalid = Some(key);
                 if matches!(
                     key,
-                    QUERY | TIMEOUT | WRITE | SOCKET | CERT | KEY | KEEPALIVE
+                    QUERY | TIMEOUT | WRITE | SOCKET | CERT | KEY | KEEPALIVE | INIT
                 ) {
                     self.advanced = true;
                 }
-                let input = self.inputs[key].clone();
-                window.on_next_frame(move |w, cx| input.update(cx, |input, cx| input.focus(w, cx)));
+                if key == INIT {
+                    let init = self.init.clone();
+                    window.on_next_frame(move |w, cx| {
+                        init.update(cx, |input, cx| input.focus(w, cx))
+                    });
+                } else {
+                    let input = self.inputs[key].clone();
+                    window.on_next_frame(move |w, cx| {
+                        input.update(cx, |input, cx| input.focus(w, cx))
+                    });
+                }
                 return self.fail(message, cx);
             }
         };
@@ -496,15 +543,11 @@ impl Manager {
             .profiles
             .iter()
             .find(|p| p.id == profile.id)
-            .is_some_and(|p| {
-                p.host == profile.host
-                    && p.username == profile.username
-                    && p.port == profile.port
-                    && p.socket_path == profile.socket_path
-            });
-        let use_saved = same && self.saved_pass;
+            .is_some_and(|p| p.same_endpoint(&profile));
+        let uses_password = self.backend.uses_password();
+        let use_saved = uses_password && same && self.saved_pass;
         let password = fields.text[PASSWORD].clone();
-        let stored = fields.save_pass && !password.is_empty();
+        let stored = uses_password && fields.save_pass && !password.is_empty();
         let store = self.store.clone();
         self.status = if login {
             format!("Connecting to {}…", profile.name)
@@ -516,16 +559,12 @@ impl Manager {
         cx.notify();
         let task = cx.background_spawn(async move {
             let id = profile.id.clone();
-            let updated = store.save_profile(
-                profile,
-                (!password.is_empty()).then(|| password.clone()),
-                fields.save_pass,
-            )?;
+            let updated = store.save_profile(profile, stored.then(|| password.clone()), stored)?;
             let connected = login.then(|| {
                 connect(
                     &store,
                     id,
-                    (!password.is_empty() || !use_saved).then_some(password),
+                    (uses_password && (!password.is_empty() || !use_saved)).then_some(password),
                 )
             });
             Ok::<_, String>((updated, connected))
@@ -599,53 +638,37 @@ impl Manager {
             }))
     }
 
-    fn form(&self, cx: &Context<Self>) -> impl IntoElement {
-        let pair = |a, b| {
-            h_flex()
-                .gap_3()
-                .child(self.field(cx, a).flex_1())
-                .child(self.field(cx, b).flex_1())
-        };
+    fn choose_backend(
+        &mut self,
+        backend: DatabaseBackend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend == backend {
+            return;
+        }
+        for (key, mysql, postgres) in [(PORT, "3306", "5432"), (USER, "root", "postgres")] {
+            let (old, new) = match backend {
+                DatabaseBackend::Postgres => (mysql, postgres),
+                DatabaseBackend::MySql => (postgres, mysql),
+                DatabaseBackend::Sqlite => break,
+            };
+            if self.inputs[key].read(cx).value() == old {
+                self.inputs[key].update(cx, |input, cx| input.set_value(new, window, cx));
+            }
+        }
+        self.inputs[PASSWORD].update(cx, |input, cx| input.set_value("", window, cx));
+        self.save_pass = false;
+        self.compression = false;
+        self.backend = backend;
+        self.invalid = None;
+        self.status.clear();
+        cx.notify();
+    }
+
+    fn credentials(&self, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
-            .id("profile-form")
-            .overflow_y_scroll()
-            .flex_1()
-            .min_w_0()
-            .h_full()
             .gap_3()
-            .px_5()
-            .py_2()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Connection details"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Configure how Harbor connects to your database."),
-                    ),
-            )
-            .child(self.field(cx, NAME))
-            .child(pair(HOST, PORT))
-            .child(pair(USER, DATABASE))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(self.switch("Verified TLS", |s| &mut s.tls, self.tls, cx))
-                    .when(!self.tls, |r| {
-                        r.child(
-                            div()
-                                .text_color(cx.theme().warning)
-                                .child("Unencrypted (localhost only)"),
-                        )
-                    }),
-            )
-            .when(self.tls, |r| r.child(self.field(cx, CA)))
             .child(self.field(cx, PASSWORD))
             .child(
                 h_flex()
@@ -681,6 +704,133 @@ impl Manager {
                         "Saved passwords use your system keyring."
                     }),
             )
+    }
+
+    fn browse_sqlite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let file = rfd::AsyncFileDialog::new()
+                .set_title("Open SQLite database")
+                .pick_file()
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                cx.notify();
+                let Some(file) = file else { return };
+                let Some(path) = file.path().to_str() else {
+                    return this.fail("Choose a UTF-8 file path.".into(), cx);
+                };
+                this.inputs[SQLITE_PATH].update(cx, |input, cx| {
+                    input.set_value(path.to_owned(), window, cx);
+                });
+                this.status.clear();
+                this.invalid = None;
+            });
+        })
+        .detach();
+    }
+
+    fn sqlite_fields(&self, cx: &Context<Self>) -> impl IntoElement {
+        let hint = if self.read_only {
+            "Choose an existing database file."
+        } else {
+            "Enter an absolute path to open or create a database, or :memory: for a temporary database."
+        };
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .items_end()
+                    .gap_2()
+                    .child(self.field(cx, SQLITE_PATH).flex_1())
+                    .child(
+                        Button::new("browse-sqlite")
+                            .label("Browse…")
+                            .disabled(self.busy)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.browse_sqlite(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint),
+            )
+    }
+
+    fn form(&self, saved: bool, cx: &Context<Self>) -> impl IntoElement {
+        let sqlite = self.backend == DatabaseBackend::Sqlite;
+        let pair = |a, b| {
+            h_flex()
+                .gap_3()
+                .child(self.field(cx, a).flex_1())
+                .child(self.field(cx, b).flex_1())
+        };
+        v_flex()
+            .id("profile-form")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap_3()
+            .px_5()
+            .py_2()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Connection details"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if self.backend == DatabaseBackend::Postgres {
+                                "Leave the database blank to use the username as the database name."
+                            } else {
+                                "Configure how Harbor connects to your database."
+                            }),
+                    ),
+            )
+            .child(h_flex().gap_2().children([
+                ("backend-mysql", "MySQL / MariaDB", DatabaseBackend::MySql),
+                ("backend-postgres", "PostgreSQL", DatabaseBackend::Postgres),
+                ("backend-sqlite", "SQLite", DatabaseBackend::Sqlite),
+            ].into_iter().map(|(id, label, backend)| {
+                Button::new(id)
+                    .small()
+                    .label(label)
+                    .selected(self.backend == backend)
+                    .disabled(self.busy || saved)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_backend(backend, window, cx)
+                    }))
+            })))
+            .child(self.field(cx, NAME))
+            .when(sqlite, |r| r.child(self.sqlite_fields(cx)))
+            .when(!sqlite, |r| {
+                r.child(pair(HOST, PORT))
+                    .child(pair(USER, DATABASE))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(self.switch("Verified TLS", |s| &mut s.tls, self.tls, cx))
+                            .when(!self.tls, |r| {
+                                r.child(
+                                    div()
+                                        .text_color(cx.theme().warning)
+                                        .child("Unencrypted (localhost only)"),
+                                )
+                            }),
+                    )
+                    .when(self.tls, |r| r.child(self.field(cx, CA)))
+                    .child(self.credentials(cx))
+            })
             .child(
                 Button::new("advanced")
                     .small()
@@ -705,26 +855,34 @@ impl Manager {
                 cx,
             ))
             .when(self.advanced, |r| {
-                r.child(pair(QUERY, TIMEOUT))
-                    .child(pair(WRITE, KEEPALIVE))
-                    .child(self.field(cx, SOCKET))
-                    .child(
-                        div()
-                            .text_xs()
-                            .child("A Unix socket uses a local connection without TCP or TLS."),
-                    )
-                    .child(self.field(cx, CERT))
-                    .child(self.field(cx, KEY))
-                    .child(self.switch(
-                        "Enable protocol compression",
-                        |s| &mut s.compression,
-                        self.compression,
-                        cx,
-                    ))
-                    .child("Session initialization SQL")
+                r.when(sqlite, |r| r.child(self.field(cx, QUERY)))
+                    .when(!sqlite, |r| {
+                        r.child(pair(QUERY, TIMEOUT))
+                            .when(self.backend == DatabaseBackend::MySql, |r| r.child(pair(WRITE, KEEPALIVE)))
+                            .when(self.backend == DatabaseBackend::Postgres, |r| r.child(self.field(cx, KEEPALIVE)))
+                            .child(self.field(cx, SOCKET))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .child(if self.backend == DatabaseBackend::Postgres {
+                                        "For a local Unix socket, enter its directory. This bypasses TCP and TLS."
+                                    } else {
+                                        "A Unix socket uses a local connection without TCP or TLS."
+                                    }),
+                            )
+                            .child(self.field(cx, CERT))
+                            .child(self.field(cx, KEY))
+                            .when(self.backend == DatabaseBackend::MySql, |r| r.child(self.switch(
+                                "Enable protocol compression",
+                                |s| &mut s.compression,
+                                self.compression,
+                                cx,
+                            )))
+                    })
+                    .child(INIT)
                     .child(
                         Textarea::new(&self.init)
-                            .aria_label("Session initialization SQL")
+                            .aria_label(INIT)
                             .disabled(self.busy),
                     )
                     .child(
@@ -783,7 +941,11 @@ impl Render for Manager {
                                     .truncate()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{}@{}:{}", p.username, p.host, p.port)),
+                                    .child(if p.backend == DatabaseBackend::Sqlite {
+                                        p.sqlite_path.clone()
+                                    } else {
+                                        format!("{}@{}:{}", p.username, p.host, p.port)
+                                    }),
                             )
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.request(Action::Select(i), w, cx)
@@ -811,7 +973,7 @@ impl Render for Manager {
                         .min(px(492.))
                         .max(px(230.)))
                     .child(profiles)
-                    .child(self.form(cx)),
+                    .child(self.form(saved, cx)),
             )
             .when(!self.status.is_empty(), |r| {
                 r.child(
@@ -831,11 +993,15 @@ impl Render for Manager {
                         .border_t_1()
                         .border_color(cx.theme().border.opacity(0.6))
                         .gap_2()
-                        .child(div().flex_1().child(if deleting {
-                            "Delete this profile and its saved password?"
-                        } else {
-                            "Discard unsaved connection changes?"
-                        }))
+                        .child(div().flex_1().child(
+                            if deleting && self.backend == DatabaseBackend::Sqlite {
+                                "Delete this profile? The SQLite database file will be kept."
+                            } else if deleting {
+                                "Delete this profile and its saved password?"
+                            } else {
+                                "Discard unsaved connection changes?"
+                            },
+                        ))
                         .child(
                             Button::new("keep")
                                 .rounded(px(6.))
@@ -959,8 +1125,88 @@ mod tests {
             explorer.update(cx, |explorer, cx| explorer.set_connect_allowed(true, cx));
             window.render_frame(cx);
             assert_ne!(window.find("connect").disabled(), Some(true));
+            window.click("backend-postgres", cx);
+            window.render_frame(cx);
+            assert_ne!(window.find("connect").disabled(), Some(true));
+            assert_ne!(window.find("save").disabled(), Some(true));
+            window.click("backend-sqlite", cx);
+            window.render_frame(cx);
+            assert_ne!(window.find("connect").disabled(), Some(true));
+            assert!(window.find("browse-sqlite").visible());
+            window.click("backend-mysql", cx);
+            window.render_frame(cx);
+            assert_ne!(window.find("connect").disabled(), Some(true));
+            assert!(window.try_find("browse-sqlite").is_none());
         })
         .unwrap();
+    }
+
+    #[test]
+    fn sqlite_validates_only_local_settings_and_round_trips() {
+        let mut form = fixture();
+        form.backend = DatabaseBackend::Sqlite;
+        assert_eq!(form.validate("db", false).unwrap_err().0, SQLITE_PATH);
+        form.text.insert(SQLITE_PATH, ":memory:".into());
+        form.text.insert(PORT, "invalid".into());
+        form.text.insert(HOST, "remote.example".into());
+        form.text.insert(CERT, "key.pem".into());
+        form.text.insert(QUERY, "40".into());
+        form.init_sql = "PRAGMA foreign_keys=ON".into();
+        let profile = form.validate("db", false).unwrap();
+        assert_eq!(profile.sqlite_path, ":memory:");
+        assert!(profile.host.is_empty() && profile.database.is_empty());
+        assert!(profile.tls_client_cert_path.is_empty());
+        assert_eq!(profile.query_timeout_seconds, 40);
+        assert_eq!(profile.init_sql, form.init_sql);
+        let restored = Fields::from_profile(Some(&profile));
+        assert_eq!(restored.validate("db", false).unwrap(), profile);
+        form.read_only = true;
+        assert_eq!(form.validate("db", false).unwrap_err().0, INIT);
+    }
+
+    #[gpui_kit::test]
+    async fn startup_skips_missing_files_and_connects_without_a_password(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::{base::Root, test::TestAppContextExt};
+        use std::time::Duration;
+        cx.update(crate::init);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.db");
+        let store = ProfileStore::new(dir.path().join("connections.json"));
+        for (id, path) in [("first", missing.to_str().unwrap()), ("second", ":memory:")] {
+            let profile = ConnectionProfile::sqlite(id.into(), id.into(), path.into());
+            store.save_profile(profile, None, false).unwrap();
+        }
+        let mut explorer = None;
+        let handle = cx.add_window(|window, cx| {
+            let entity = cx.new(|cx| Explorer::new(window, cx));
+            entity.update(cx, |explorer, _| explorer.store = store);
+            explorer = Some(entity.clone());
+            Root::new(entity, window, cx)
+        });
+        let explorer = explorer.unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            explorer.read(cx).connection.as_ref().is_some()
+        })
+        .await;
+        cx.update(|cx| {
+            let connection = explorer.read(cx).connection.as_ref().unwrap();
+            assert_eq!(connection.profile_id, "second");
+            assert_eq!(connection.database.as_deref(), Some("main"));
+        });
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn postgres_profile_keeps_its_backend_and_database() {
+        let mut form = fixture();
+        form.backend = DatabaseBackend::Postgres;
+        form.text.insert(PORT, "5432".into());
+        form.text.insert(USER, "postgres".into());
+        form.text.insert(DATABASE, "app".into());
+        let profile = form.validate("pg", false).unwrap();
+        assert!(Fields::from_profile(Some(&profile)) == form);
     }
 
     #[test]

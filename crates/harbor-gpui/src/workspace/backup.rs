@@ -29,6 +29,9 @@ impl Workspace {
         let Some(conn) = self.connection.clone() else {
             return;
         };
+        if !conn.info.engine.is_mysql_family() {
+            return;
+        }
         let panel = cx.new(|_| BackupPanel {
             options: BackupOptions::default(),
             tables: None,
@@ -41,7 +44,7 @@ impl Workspace {
         let handle = panel.clone();
         cx.spawn_in(window, async move |_, cx| {
             let result = task.await;
-            let _ = handle.update(cx, |panel, cx| {
+            handle.update(cx, |panel, cx| {
                 match result {
                     Ok(tables) => {
                         panel.selected = tables.iter().cloned().collect();

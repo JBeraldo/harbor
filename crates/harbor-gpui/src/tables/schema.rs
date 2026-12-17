@@ -454,19 +454,22 @@ impl TableView {
                     .child(div().font_weight(gpui::FontWeight::MEDIUM).child(title))
                     .child(hint(cx, summary)),
             )
-            .when_some(drop, |v, clause| {
-                let sql = alter(&self.spec, &clause);
-                v.child(
-                    Button::new(("remove-object", i))
-                        .small()
-                        .ghost()
-                        .label("Remove…")
-                        .disabled(self.busy())
-                        .on_click(
-                            cx.listener(move |_, _, _, cx| cx.emit(Event::NewConsole(sql.clone()))),
-                        ),
-                )
-            })
+            .when_some(
+                drop.filter(|_| self.connection.info.engine.is_mysql_family()),
+                |v, clause| {
+                    let sql = alter(&self.spec, &clause);
+                    v.child(
+                        Button::new(("remove-object", i))
+                            .small()
+                            .ghost()
+                            .label("Remove…")
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(Event::NewConsole(sql.clone()))
+                            })),
+                    )
+                },
+            )
     }
 
     pub(super) fn schema_view(&self, schema: &Schema, cx: &mut Context<Self>) -> gpui::Div {
@@ -485,6 +488,10 @@ impl TableView {
                     (Section::Checks, "Checks"),
                 ]
                 .into_iter()
+                .filter(|(section, _)| {
+                    self.connection.info.engine.is_mysql_family()
+                        || !matches!(section, Section::Options | Section::Checks)
+                })
                 .map(|(section, label)| {
                     btn(label, label)
                         .when(section == schema.section, |b| b.primary())
@@ -553,7 +560,8 @@ impl TableView {
                     .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
                     .child(hint(cx, description)),
             );
-            if let Some(label) = add
+            if self.connection.info.engine.is_mysql_family()
+                && let Some(label) = add
                 && schema.form.is_none()
             {
                 heading = heading.child(

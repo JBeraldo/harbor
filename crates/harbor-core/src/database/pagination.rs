@@ -96,7 +96,8 @@ impl PageCursor {
                 .iter()
                 .map(|v| match v {
                     SqlValue::Bytes(bytes) => bytes.capacity(),
-                    SqlValue::Int(s)
+                    SqlValue::Text(s)
+                    | SqlValue::Int(s)
                     | SqlValue::UInt(s)
                     | SqlValue::Float(s)
                     | SqlValue::Double(s) => s.capacity(),

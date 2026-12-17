@@ -10,18 +10,31 @@ use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 use harbor_core::sql::tokens;
 
-pub fn confirm(sql: &str) -> bool {
-    [true, false].into_iter().any(|escapes| {
-        tokens(sql, escapes).map_or(true, |words| {
-            words.iter().any(|word| {
-                [
-                    "ALTER", "DELETE", "DROP", "RENAME", "REPLACE", "TRUNCATE", "UPDATE",
-                ]
-                .iter()
-                .any(|keyword| word.eq_ignore_ascii_case(keyword))
-            })
+pub fn confirm(sql: &str, engine: DatabaseEngine) -> bool {
+    let destructive = |words: Vec<&str>| {
+        words.iter().enumerate().any(|(i, word)| {
+            if engine == DatabaseEngine::Sqlite
+                && word.eq_ignore_ascii_case("REPLACE")
+                && words.get(i + 1) == Some(&"(")
+            {
+                return false;
+            }
+            [
+                "ALTER", "DELETE", "DROP", "RENAME", "REPLACE", "TRUNCATE", "UPDATE",
+            ]
+            .iter()
+            .any(|keyword| word.eq_ignore_ascii_case(keyword))
         })
-    })
+    };
+    if engine == DatabaseEngine::Postgres {
+        return harbor_core::sql::postgres_tokens(sql).map_or(true, destructive);
+    }
+    if engine == DatabaseEngine::Sqlite {
+        return harbor_core::sql::sqlite_tokens(sql).map_or(true, destructive);
+    }
+    [true, false]
+        .into_iter()
+        .any(|escapes| tokens(sql, escapes).map_or(true, destructive))
 }
 
 pub fn explain(sql: &str) -> Result<String, &'static str> {
@@ -234,6 +247,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn postgres_confirmation_observes_operators_and_comments() {
+        assert!(confirm(
+            "SELECT 1 # 2; DROP TABLE items",
+            DatabaseEngine::Postgres
+        ));
+        assert!(!confirm(
+            "SELECT 1 --DROP TABLE items",
+            DatabaseEngine::Postgres
+        ));
+    }
+
+    #[test]
     fn explain_requires_one_select_in_both_sql_modes() {
         for sql in [
             "SELECT 1; DELETE FROM users",
@@ -253,7 +278,10 @@ mod tests {
 
     #[test]
     fn confirmation_skips_ordinary_comments_and_handles_control_whitespace() {
-        assert!(!confirm("SELECT 'DELETE FROM users', `UPDATE` /* DROP */"));
+        assert!(!confirm(
+            "SELECT 'DELETE FROM users', `UPDATE` /* DROP */",
+            DatabaseEngine::MySql
+        ));
         for sql in [
             r"SELECT 'value\'; DELETE FROM users; SELECT '",
             "SELECT 1; /*M! DELETE */",
@@ -261,8 +289,25 @@ mod tests {
             "SELECT 1 --\x01'\n; DELETE FROM users",
             "SELECT 1 --\x7f'\n; DELETE FROM users",
         ] {
-            assert!(confirm(sql), "{sql}");
+            assert!(confirm(sql, DatabaseEngine::MySql), "{sql}");
         }
+    }
+
+    #[test]
+    fn sqlite_confirmation_recognizes_brackets_and_line_comments() {
+        assert!(!confirm(
+            "SELECT replace('abc', 'b', 'x')",
+            DatabaseEngine::Sqlite
+        ));
+        assert!(confirm("REPLACE INTO t VALUES (1)", DatabaseEngine::Sqlite));
+        assert!(!confirm(
+            "SELECT [DROP] FROM t --DELETE",
+            DatabaseEngine::Sqlite
+        ));
+        assert!(confirm(
+            "SELECT [x#]; DELETE FROM t",
+            DatabaseEngine::Sqlite
+        ));
     }
 
     #[test]

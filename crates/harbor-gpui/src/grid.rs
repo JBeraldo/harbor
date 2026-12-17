@@ -59,7 +59,7 @@ pub enum GridEditor {
 struct Rows {
     editor: Option<GridEditor>,
     owner: WeakEntity<Grid>,
-    editable: bool,
+    sortable: bool,
     data: Arc<QueryResults>,
     visible: Vec<usize>,
     columns: Vec<usize>,
@@ -145,7 +145,7 @@ impl Grid {
                 Rows {
                     editor: None,
                     owner,
-                    editable,
+                    sortable: false,
                     visible: (0..data.rows.len()).collect(),
                     columns: (0..data.columns.len()).collect(),
                     data,
@@ -200,7 +200,10 @@ impl Grid {
 
     pub fn set_metadata(&mut self, metadata: Option<TableMetadata>, cx: &mut Context<Self>) {
         self.metadata = metadata;
-        self.table.update(cx, |_, cx| cx.notify());
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().sortable = self.metadata.is_some();
+            cx.notify();
+        });
         cx.notify();
     }
 

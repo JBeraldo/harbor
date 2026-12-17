@@ -64,6 +64,10 @@ impl Workspace {
                 .as_ref()
                 .map(|c| c.profile_id.clone())
                 .unwrap_or_default(),
+            table_target: self
+                .connection
+                .as_ref()
+                .map(|c| c.session.recovery_target()),
             active: self.active.clone(),
             recover: self.recover,
             recover_rows: self.recover_rows,
@@ -104,6 +108,7 @@ impl Workspace {
             && let Some(pending) = &self.pending
         {
             session.profile_id = pending.profile_id.clone();
+            session.table_target.clone_from(&pending.table_target);
             let mut order = pending.tab_order.clone();
             for id in &session.tab_order {
                 if !order.contains(id) {
