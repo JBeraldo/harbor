@@ -18,6 +18,22 @@ impl DatabaseEngine {
         matches!(self, Self::MySql | Self::MariaDb)
     }
 
+    pub fn quote_identifier(self, name: &str) -> String {
+        if self.is_mysql_family() {
+            crate::sql::quote_identifier(name)
+        } else {
+            crate::sql::quote_standard_identifier(name)
+        }
+    }
+
+    pub fn qualified_name(self, qualifier: &str, name: &str) -> String {
+        format!(
+            "{}.{}",
+            self.quote_identifier(qualifier),
+            self.quote_identifier(name)
+        )
+    }
+
     pub fn drop_check_keyword(self) -> &'static str {
         match self {
             Self::MariaDb | Self::Postgres | Self::Sqlite => "CONSTRAINT",

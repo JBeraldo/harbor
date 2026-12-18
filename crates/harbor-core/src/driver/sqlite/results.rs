@@ -42,6 +42,7 @@ impl Live {
                 &mut budget,
                 &mut writer,
                 &[],
+                &[],
             )?;
             // changes() still describes the last DML after SELECT and DDL.
             if self.conn.total_changes() != before {
@@ -126,7 +127,15 @@ pub(super) fn collect_page(
                 .map(|column| (i, column.as_str()))
         })
         .collect::<Vec<_>>();
-    collect(rows, columns, limit, &mut budget, &mut None, &references)
+    collect(
+        rows,
+        columns,
+        limit,
+        &mut budget,
+        &mut None,
+        &references,
+        metadata.primary_key(),
+    )
 }
 
 // Bind the original storage class when following a key. A UTF-8 blob and
@@ -148,9 +157,16 @@ fn collect(
     budget: &mut usize,
     writer: &mut Option<Export>,
     references: &[(usize, &str)],
+    primary: &[String],
 ) -> Result<QueryResults, DatabaseError> {
     let width = columns.len();
+    let key_indices = primary
+        .iter()
+        .map(|name| columns.iter().position(|c| c == name))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
     let mut result = QueryResults {
+        primary_key_columns: primary.to_vec(),
         columns,
         binary_columns: vec![false; width],
         json_columns: vec![false; width],
@@ -208,6 +224,20 @@ fn collect(
                 }
                 result.foreign_key_values.push(keys);
             }
+            if !key_indices.is_empty() {
+                let keys = key_indices
+                    .iter()
+                    .map(|&i| {
+                        if truncated[i] || nulls[i] {
+                            return None;
+                        }
+                        key_value(row.get_ref(i).ok()?)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default();
+                result.row_keys.push(keys);
+                result.row_versions.push(version(row)?);
+            }
             result.rows.push(values);
             result.null_cells.push(nulls);
             result.truncated_cells.push(truncated);
@@ -216,4 +246,36 @@ fn collect(
         }
     }
     Ok(result)
+}
+
+// Include storage classes, field boundaries and all bytes beyond the preview.
+pub(super) fn version(row: &Row<'_>) -> rusqlite::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for (i, name) in row.as_ref().column_names().enumerate() {
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name);
+        let value = row.get_ref(i)?;
+        match value {
+            ValueRef::Null => hash.update([0]),
+            ValueRef::Integer(n) => {
+                hash.update([1]);
+                hash.update(n.to_le_bytes());
+            }
+            ValueRef::Real(n) => {
+                hash.update([2]);
+                hash.update(n.to_le_bytes());
+            }
+            ValueRef::Text(b) | ValueRef::Blob(b) => {
+                hash.update([if matches!(value, ValueRef::Text(_)) {
+                    3
+                } else {
+                    4
+                }]);
+                hash.update((b.len() as u64).to_le_bytes());
+                hash.update(b);
+            }
+        }
+    }
+    Ok(crate::digest_hex(&hash.finalize()))
 }

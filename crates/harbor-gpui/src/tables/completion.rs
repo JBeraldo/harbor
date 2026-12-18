@@ -13,15 +13,17 @@ use std::{ops::Range, sync::Arc};
 
 pub(super) struct FilterCompletions {
     input: Entity<InputState>,
+    engine: harbor_core::connection::DatabaseEngine,
     completions: Completions,
     matches: Vec<CompletionItem>,
     selected: Option<IndexPath>,
 }
 
 impl FilterCompletions {
-    pub fn new(input: Entity<InputState>) -> Self {
+    pub fn new(input: Entity<InputState>, engine: harbor_core::connection::DatabaseEngine) -> Self {
         Self {
             input,
+            engine,
             completions: Completions::default(),
             matches: Vec::new(),
             selected: None,
@@ -131,7 +133,7 @@ impl ListDelegate for FilterCompletions {
             if let Some(range) = word_range(&text, input.cursor()) {
                 // Quoting also handles reserved words and unusual column names.
                 let replacement = if item.kind == Some(CompletionItemKind::FIELD) {
-                    harbor_core::sql::quote_identifier(&item.label)
+                    self.engine.quote_identifier(&item.label)
                 } else {
                     item.label
                 };
@@ -176,7 +178,10 @@ mod tests {
         let mut input = None;
         let window = cx.add_window(|window, cx| {
             let field = cx.new(|cx| InputState::new(window, cx));
-            let mut delegate = FilterCompletions::new(field.clone());
+            let mut delegate = FilterCompletions::new(
+                field.clone(),
+                harbor_core::connection::DatabaseEngine::MySql,
+            );
             delegate.set_columns("users".into(), vec!["name".into()]);
             let list = cx.new(|cx| ListState::new(delegate, window, cx));
             input = Some(field.clone());

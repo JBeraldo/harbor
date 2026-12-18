@@ -368,6 +368,15 @@ fn sqlite_dispatch_uses_a_local_file_without_credentials() {
     assert_eq!(response.batch.results[2].rows[0], ["1"]);
     assert_eq!(response.database.unwrap().as_deref(), Some("main"));
     assert!(!session.disconnected());
+    assert!(session.database_file("main", &path, false).is_err());
+    assert!(session.database_file("main", &path, true).is_err());
+    assert!(
+        session
+            .begin_query("export".into())
+            .unwrap()
+            .run_to_file("SELECT 1", &path, false)
+            .is_err()
+    );
     let mut ro = profile;
     ro.read_only = true;
     store.save_profile(ro, None, false).unwrap();
@@ -375,6 +384,33 @@ fn sqlite_dispatch_uses_a_local_file_without_credentials() {
     assert_eq!(reader.recovery_target(), session.recovery_target());
     assert_eq!(reader.list_tables("main").unwrap(), ["t"]);
     let reader = Arc::new(reader);
+    let backup = dir.path().join("readonly.sqlite");
+    reader
+        .backup_database("main", &backup, &BackupOptions::default())
+        .unwrap();
+    assert!(matches!(
+        reader.database_file("main", &backup, true),
+        Err(DatabaseError::Transaction(_))
+    ));
+    let request = TableChangeRequest {
+        database: "main".into(),
+        schema: None,
+        table: "t".into(),
+        primary_key_columns: vec![],
+        changes: vec![],
+        inserts: vec![crate::table::row_ops::InsertRow {
+            values: vec![],
+            defaults: vec![],
+            source: None,
+        }],
+    };
+    assert!(
+        reader
+            .apply_changes(&request)
+            .unwrap_err()
+            .to_string()
+            .contains("read-only")
+    );
     assert!(
         reader
             .begin_query("write".into())
@@ -390,4 +426,180 @@ fn sqlite_dispatch_uses_a_local_file_without_credentials() {
     assert_eq!(read.batch.results[0].rows[0], ["1"]);
     store.delete_profile("local").unwrap();
     assert!(path.exists());
+}
+
+pub(super) fn exercise_grid(
+    session: &Arc<DatabaseSession>,
+    database: &str,
+    schema: Option<&str>,
+) -> Result<(), DatabaseError> {
+    use crate::{
+        database::{CellUpdate, RowChange},
+        table::row_ops::{InsertRow, RowIdentity},
+        transfer::{Tasks, preview_csv},
+    };
+    let table = "items";
+    let page = || TablePageQuery {
+        database,
+        schema,
+        table,
+        filter_expression: None,
+        sort_column: None,
+        sort_descending: false,
+        page_size: 5,
+        offset: 0,
+        equality_filters: &[],
+        cursor: None,
+    };
+    let initial = session.read_page(page(), false)?.results;
+    assert_eq!(initial.primary_key_columns, ["id"]);
+    assert!(initial.truncated_cells[0][1]);
+    let source = RowIdentity {
+        keys: initial.row_keys[0].clone(),
+        version: initial.row_versions[0].clone(),
+    };
+    let cell = CellRequest {
+        database: database.into(),
+        schema: schema.map(Into::into),
+        table: table.into(),
+        primary_key_columns: vec!["id".into()],
+        source: source.clone(),
+        column: "body".into(),
+    };
+    assert_eq!(session.full_cell(&cell)?.value.unwrap(), "a".repeat(600));
+    let mut req = TableChangeRequest {
+        database: database.into(),
+        schema: schema.map(Into::into),
+        table: table.into(),
+        primary_key_columns: vec!["id".into()],
+        changes: vec![],
+        inserts: vec![InsertRow {
+            source: Some(source.clone()),
+            defaults: vec![],
+            values: vec![],
+        }],
+    };
+    assert!(session.preview_changes(&req)?[0].sql.contains("SELECT"));
+    if schema.is_none() {
+        session
+            .begin_query("begin".into())?
+            .transaction(TransactionCommand::Begin)?;
+        assert!(matches!(
+            session.apply_changes(&req),
+            Err(DatabaseError::Transaction(_))
+        ));
+        assert_eq!(session.transaction().active, Some(true));
+        session
+            .begin_query("rollback".into())?
+            .transaction(TransactionCommand::Rollback)?;
+    }
+    assert_eq!(session.apply_changes(&req)?, 1);
+    req.inserts.clear();
+    let rows = session.read_page(page(), false)?.results;
+    assert_eq!(rows.rows.len(), 2);
+    for i in 0..2 {
+        req.changes.push(RowChange {
+            keys: rows.row_keys[i].clone(),
+            version: rows.row_versions[i].clone(),
+            delete: false,
+            updates: vec![CellUpdate {
+                column: "body".into(),
+                value: Some("O'Brien".into()),
+            }],
+        });
+    }
+    req.changes[1].version = "stale".into();
+    assert!(matches!(
+        session.apply_changes(&req),
+        Err(DatabaseError::Conflict(_))
+    ));
+    assert_eq!(session.full_cell(&cell)?.value.unwrap(), "a".repeat(600));
+    req.changes[1].version = rows.row_versions[1].clone();
+    req.changes[1].delete = true;
+    assert_eq!(session.apply_changes(&req)?, 2);
+    assert!(matches!(
+        session.full_cell(&cell),
+        Err(DatabaseError::Conflict(_))
+    ));
+    let tasks = Arc::new(Tasks::default());
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("rows.csv");
+    let mut export = ExportRequest {
+        database: database.into(),
+        schema: schema.map(Into::into),
+        table: table.into(),
+        filter: "id=1".into(),
+        sort_column: Some("body".into()),
+        sort_descending: true,
+        equality_filters: vec![],
+        spreadsheet_safe: false,
+        path: file.to_string_lossy().into_owned(),
+    };
+    let transfer = || session.begin_transfer(&tasks, "transfer".into());
+    let done = transfer()?.export(&export, |_| {})?;
+    assert_eq!(done.rows, 1, "{done:?}");
+    assert_eq!(std::fs::read_to_string(&file)?, "id,body\n1,O'Brien\n");
+    let mut import = ImportRequest {
+        database: database.into(),
+        schema: schema.map(Into::into),
+        table: table.into(),
+        path: export.path.clone(),
+        fingerprint: preview_csv(&file)?.fingerprint,
+        mappings: vec![None, Some("body".into())],
+        null_marker: r"\N".into(),
+        batch_size: 2,
+    };
+    let done = transfer()?.import(&import, |_| {})?;
+    assert_eq!(done.rows, 1, "{done:?}");
+    std::fs::write(&file, "id,body\n1,one\n2,two\n3,three\n4,four\n")?;
+    assert!(transfer()?.import(&import, |_| {}).is_err());
+    import.fingerprint = preview_csv(&file)?.fingerprint;
+    let done = transfer()?.import(&import, |p| {
+        if p.phase == "Importing" && p.rows == 2 {
+            tasks.cancel("transfer")
+        }
+    })?;
+    assert!(done.cancelled && done.rows == 2, "{done:?}");
+    assert_eq!(session.read_page(page(), false)?.results.rows.len(), 4);
+    std::fs::write(&file, "id,body\n1,ok\n2,bad\n")?;
+    import.fingerprint = preview_csv(&file)?.fingerprint;
+    let failed = transfer()?.import(&import, |_| {})?;
+    assert!(failed.error.is_some() && failed.rows == 0, "{failed:?}");
+    assert_eq!(session.read_page(page(), false)?.results.rows.len(), 4);
+    export.path = dir.path().join("rows.sql").to_string_lossy().into_owned();
+    let done = transfer()?.export(&export, |_| {})?;
+    assert_eq!(done.rows, 1, "{done:?}");
+    let inserts = std::fs::read_to_string(&export.path)?;
+    assert!(inserts.contains("O''Brien"));
+    let target = if let Some(schema) = schema {
+        format!("\"{schema}\".items")
+    } else {
+        "main.items".to_owned()
+    };
+    let replay = session.begin_query("replay".into())?.execute(&format!(
+        "BEGIN; DELETE FROM {target} WHERE id=1; {inserts} ROLLBACK;"
+    ))?;
+    assert!(replay.batch.error.is_none(), "{:?}", replay.batch.error);
+    let json = dir.path().join("query.json");
+    assert_eq!(
+        session.begin_query("stream".into())?.run_to_file(
+            "SELECT 'abc' AS x, NULL AS y",
+            &json,
+            false
+        )?,
+        1
+    );
+    let data = std::fs::read(&json)?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&data).unwrap(),
+        serde_json::json!([{"x":"abc","y":null}])
+    );
+    assert!(
+        session
+            .begin_query("stream".into())?
+            .run_to_file("SELECT 1 AS x, 2 AS x", &json, false)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(json)?, data);
+    Ok(())
 }

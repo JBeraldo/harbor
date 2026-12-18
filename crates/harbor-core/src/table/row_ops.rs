@@ -27,9 +27,21 @@ pub(crate) struct InsertPlan {
     pub parameters: Vec<Value>,
 }
 
+pub fn automatic(column: &ColumnInfo) -> bool {
+    column.extra.to_ascii_lowercase().contains("auto_increment")
+        || column.extra.ends_with("AS IDENTITY")
+        || column.extra == "ROWID"
+        || column
+            .default_value
+            .as_deref()
+            .is_some_and(|s| s.starts_with("nextval("))
+}
+
 pub fn generated(column: &ColumnInfo) -> bool {
     let extra = column.extra.to_ascii_uppercase();
-    extra.contains("VIRTUAL GENERATED") || extra.contains("STORED GENERATED")
+    extra.contains("VIRTUAL GENERATED")
+        || extra.contains("STORED GENERATED")
+        || extra == "GENERATED ALWAYS AS IDENTITY"
 }
 
 pub(crate) fn insert_plan(
@@ -359,6 +371,8 @@ fn valid_time(text: &str, duration: bool, precision: usize) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct CellRequest {
     pub database: String,
+    #[serde(default)]
+    pub schema: Option<String>,
     pub table: String,
     pub primary_key_columns: Vec<String>,
     pub source: RowIdentity,
@@ -534,6 +548,7 @@ mod tests {
         .unwrap();
         let request = TableChangeRequest {
             database: db,
+            schema: None,
             table,
             primary_key_columns: vec![],
             changes: vec![],
@@ -568,6 +583,7 @@ mod tests {
             let full = "long α text ".repeat(1000);
             let mut request = TableChangeRequest {
                 database: db.clone(),
+                schema: None,
                 table: table.clone(),
                 primary_key_columns: vec!["id".into()],
                 changes: vec![],
@@ -608,6 +624,7 @@ mod tests {
                 &mut conn,
                 &CellRequest {
                     database: db.clone(),
+                    schema: None,
                     table: table.clone(),
                     primary_key_columns: vec!["id".into()],
                     source: identity.clone(),
@@ -620,6 +637,7 @@ mod tests {
                 &mut conn,
                 &CellRequest {
                     database: db.clone(),
+                    schema: None,
                     table: table.clone(),
                     primary_key_columns: vec!["id".into()],
                     source: identity.clone(),

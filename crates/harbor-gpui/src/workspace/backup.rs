@@ -15,6 +15,7 @@ use harbor_core::session::BackupOptions;
 use std::{collections::BTreeSet, sync::Arc};
 
 struct BackupPanel {
+    postgres: bool,
     options: BackupOptions,
     tables: Option<Vec<String>>,
     selected: BTreeSet<String>,
@@ -29,10 +30,17 @@ impl Workspace {
         let Some(conn) = self.connection.clone() else {
             return;
         };
-        if !conn.info.engine.is_mysql_family() {
+        if conn.info.engine == harbor_core::connection::DatabaseEngine::Sqlite {
+            self.database_file(
+                database::Operation::Backup(db, BackupOptions::default()),
+                window,
+                cx,
+            );
             return;
         }
+        let postgres = conn.info.engine == harbor_core::connection::DatabaseEngine::Postgres;
         let panel = cx.new(|_| BackupPanel {
+            postgres,
             options: BackupOptions::default(),
             tables: None,
             selected: BTreeSet::new(),
@@ -40,13 +48,26 @@ impl Workspace {
         });
         let session = conn.session.clone();
         let database = db.clone();
-        let task = cx.background_spawn(async move { session.list_tables(&database) });
+        let task = cx.background_spawn(async move {
+            if postgres {
+                let catalog = session.explorer_catalog(&database)?;
+                let objects = catalog
+                    .tables
+                    .into_iter()
+                    .chain(catalog.views)
+                    .collect::<Vec<_>>();
+                Ok((catalog.schema, objects))
+            } else {
+                session.list_tables(&database).map(|tables| (None, tables))
+            }
+        });
         let handle = panel.clone();
         cx.spawn_in(window, async move |_, cx| {
             let result = task.await;
             handle.update(cx, |panel, cx| {
                 match result {
-                    Ok(tables) => {
+                    Ok((schema, tables)) => {
+                        panel.options.schema = schema;
                         panel.selected = tables.iter().cloned().collect();
                         panel.tables = Some(tables);
                     }
@@ -125,6 +146,14 @@ impl Render for BackupPanel {
                 self.options.single_transaction,
             ),
         ] {
+            if self.postgres && !matches!(id, "structure" | "data" | "drop") {
+                continue;
+            }
+            let label = if self.postgres && id == "drop" {
+                "Drop existing objects before recreating them"
+            } else {
+                label
+            };
             options = options.child(Checkbox::new(id).label(label).checked(checked).on_click(
                 cx.listener(move |this, checked: &bool, _, cx| {
                     match id {
@@ -145,6 +174,9 @@ impl Render for BackupPanel {
         }
         let mut list = v_flex().gap_1();
         if let Some(tables) = &self.tables {
+            if self.postgres {
+                list = list.child(format!("Showing schema {}. Select all to back up the entire database across all schemas.", self.options.schema.as_deref().unwrap_or_default()));
+            }
             if tables.is_empty() {
                 list = list.child("No tables or views in this database.");
             }
@@ -176,7 +208,7 @@ impl Render for BackupPanel {
                     .child(Button::new("backup-all").small().label("Select all").on_click(cx.listener(|this, _, _, cx| { if let Some(tables) = &this.tables { this.selected = tables.iter().cloned().collect(); } cx.notify(); })))
                     .child(Button::new("backup-none").small().label("Clear").on_click(cx.listener(|this, _, _, cx| { this.selected.clear(); cx.notify(); })))))
             .child(div().id("backup-table-list").max_h(px(180.)).overflow_y_scroll().child(list))
-            .child(crate::components::hint(cx, "Routines and events apply to the whole database. A single transaction protects transactional tables only."))
+            .child(crate::components::hint(cx, if self.postgres {"Requires pg_dump. Selected tables may depend on objects outside the dump. Ownership and grants are excluded."}else{"Routines and events apply to the whole database. A single transaction protects transactional tables only."}))
             .when_some(self.error.clone(), |view, error| view.child(div().text_color(cx.theme().danger).child(error)))
     }
 }

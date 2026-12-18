@@ -188,6 +188,7 @@ fn isolated_grid_edits_do_not_commit_an_open_console_transaction() {
             .unwrap();
         let request = TableChangeRequest {
             database: database.clone(),
+            schema: None,
             table: table.clone(),
             primary_key_columns: page.primary_key_columns.clone(),
             inserts: vec![],
@@ -201,7 +202,13 @@ fn isolated_grid_edits_do_not_commit_an_open_console_transaction() {
                 }],
             }],
         };
-        assert_eq!(apply_table_changes_isolated(options, &request).unwrap(), 1);
+        assert_eq!(
+            crate::session::DatabaseSession::from_options(options)
+                .unwrap()
+                .apply_changes(&request)
+                .unwrap(),
+            1
+        );
         let rows: Vec<(i32, i32)> = observer
             .query(format!("SELECT * FROM {qualified} ORDER BY id"))
             .unwrap();
@@ -283,6 +290,7 @@ fn indexed_cursor_preserves_composite_keys_filters_and_page_boundaries() {
         }];
         let page = |offset, cursor| TablePageQuery {
             database: &database,
+            schema: None,
             table: &table,
             filter_expression: None,
             sort_column: None,
@@ -448,6 +456,7 @@ fn paginated_tables_preserve_composite_foreign_key_values() {
             "numeric foreign keys must be editable"
         );
         let request = TableChangeRequest {
+            schema: None,
             inserts: Vec::new(),
             database: db.clone(),
             table: child.clone(),
@@ -517,6 +526,7 @@ fn table_edits_preserve_row_versions_and_detect_conflicts() {
         let loaded =
             filter_table(&mut connection, &database, &table, None, Some("id"), false).unwrap();
         let mut request = TableChangeRequest {
+            schema: None,
             inserts: Vec::new(),
             database: database.clone(),
             table: table.clone(),

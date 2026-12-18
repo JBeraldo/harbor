@@ -87,7 +87,7 @@ impl Driver for MySqlDriver {
             hash.update(field.as_bytes());
         }
         hash.update(self.options.get_tcp_port().to_le_bytes());
-        format!("{:x}", hash.finalize())
+        crate::digest_hex(&hash.finalize())
     }
 
     fn query_timeout(&self) -> Duration {
@@ -126,18 +126,16 @@ impl Driver for MySqlDriver {
         }
         Some(Box::new(Conn::new((*self.options).clone()).ok()?))
     }
-    fn open_import(&self) -> Result<Box<dyn ImportConnection>, DatabaseError> {
+    fn open_writer(&self) -> Result<Option<Box<dyn Writer>>, DatabaseError> {
         let conn = Conn::new((*self.options).clone()).map_err(DatabaseError::Connection)?;
-        Ok(Box::new(Importer {
+        Ok(Some(Box::new(Isolated {
             conn,
             options: self.options.clone(),
-        }))
-    }
-    fn apply_changes(&self, request: &TableChangeRequest) -> Result<usize, DatabaseError> {
-        database::apply_table_changes_isolated((*self.options).clone(), request)
+        })))
     }
     fn database_file(
         &self,
+        _: &mut dyn Connection,
         db: &str,
         path: &Path,
         restore: bool,
@@ -233,12 +231,15 @@ impl Connection for Live {
     }
 }
 
-struct Importer {
+struct Isolated {
     conn: Conn,
     options: Arc<Opts>,
 }
-impl ImportConnection for Importer {
-    fn interrupt(&self) -> Interrupt {
+impl Writer for Isolated {
+    fn apply_changes(&mut self, request: &TableChangeRequest) -> Result<usize, DatabaseError> {
+        database::apply_table_changes(&mut self.conn, request)
+    }
+    fn write_interrupt(&self) -> Interrupt {
         interrupt(self.options.clone(), self.conn.connection_id())
     }
     fn import(

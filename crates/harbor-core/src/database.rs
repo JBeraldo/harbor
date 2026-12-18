@@ -12,8 +12,10 @@ pub use results::{PreviewBudget, QueryBatch, QueryResults};
 pub use values::{DateValue, SqlValue, TimeValue};
 
 pub(crate) use mutations::{
-    apply_table_changes_isolated, ensure_transactional_table, preview_table_changes,
+    apply_table_changes, ensure_transactional_table, preview_table_changes,
 };
+#[cfg(test)]
+pub(crate) use pagination::filter_table_page;
 pub(crate) use pagination::{read_table_page, table_select};
 #[cfg(test)]
 pub(crate) use results::run_query_batch;
@@ -24,8 +26,6 @@ pub(crate) use values::{
     MAX_BINARY_BYTES, MAX_CELL_CHARS, display_value, format_binary, hash_row, is_binary_column,
     truncate_chars,
 };
-#[cfg(test)]
-pub(crate) use {mutations::apply_table_changes, pagination::filter_table_page};
 
 use crate::{error::DatabaseError, sql::quote_identifier};
 use mysql::{Conn, Row, prelude::Queryable};
@@ -48,7 +48,7 @@ pub(crate) fn get_table_ddl(
 ) -> Result<String, DatabaseError> {
     let exists: Option<String> = connection.exec_first(
         "SELECT TABLE_NAME FROM information_schema.TABLES \
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE = 'BASE TABLE'",
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW')",
         (database, table),
     )?;
     if exists.is_none() {

@@ -32,8 +32,18 @@ pub struct ForeignKey {
     pub name: String,
     pub columns: Vec<String>,
     pub referenced_database: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub referenced_schema: Option<String>,
     pub referenced_table: String,
     pub referenced_columns: Vec<String>,
+}
+
+impl ForeignKey {
+    pub fn referenced_qualifier(&self) -> &str {
+        self.referenced_schema
+            .as_deref()
+            .unwrap_or(&self.referenced_database)
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -257,6 +267,7 @@ fn load_tables_metadata(
                     name,
                     columns: vec![column],
                     referenced_database,
+                    referenced_schema: None,
                     referenced_table,
                     referenced_columns: vec![referenced_column],
                 });
@@ -501,7 +512,7 @@ mod tests {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableDetails {
     pub engine: Option<String>,
@@ -551,8 +562,8 @@ pub(crate) fn load_table_details(
     table: &str,
 ) -> Result<TableDetails, DatabaseError> {
     let row: Option<Row> = conn.exec_first(
-        "SELECT ENGINE, TABLE_COLLATION, CAST(AUTO_INCREMENT AS CHAR), ROW_FORMAT, CREATE_OPTIONS \
-         FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE = 'BASE TABLE'",
+        "SELECT ENGINE, TABLE_COLLATION, CAST(AUTO_INCREMENT AS CHAR), ROW_FORMAT, COALESCE(CREATE_OPTIONS, '') \
+         FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW')",
         (database, table),
     )?;
     let row = row.ok_or_else(|| "Table no longer exists or is not accessible".to_owned())?;

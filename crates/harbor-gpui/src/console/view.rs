@@ -28,6 +28,7 @@ impl Console {
                 .as_ref()
                 .is_none_or(|c| c.session.disconnected());
         let connection = self.connection.as_ref();
+        let connected = connection.is_some();
         let mysql = connection.is_some_and(|c| c.info.engine.is_mysql_family());
         let owner = cx.weak_entity();
         let db = connection
@@ -118,7 +119,7 @@ impl Console {
                             let save = owner.clone();
                             let rename = owner.clone();
                             let mut menu = menu;
-                            if mysql {
+                            if connected {
                                 for (label, ext) in [
                                     ("Run SELECT to CSV…", "csv"),
                                     ("Run SELECT to JSON…", "json"),

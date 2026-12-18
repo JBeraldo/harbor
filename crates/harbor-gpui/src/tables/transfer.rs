@@ -142,6 +142,7 @@ impl TableView {
             }
             Some(ImportRequest {
                 database: spec.database.clone(),
+                schema: spec.schema.clone(),
                 table: spec.table.clone(),
                 path: csv.path.clone(),
                 fingerprint: preview.fingerprint.clone(),
@@ -154,6 +155,7 @@ impl TableView {
         };
         let export = ExportRequest {
             database: spec.database,
+            schema: spec.schema.clone(),
             table: spec.table,
             path: csv.path.clone(),
             filter: spec.filter,
@@ -200,7 +202,11 @@ impl TableView {
         .detach();
         csv.task_id = id;
         self.run(
-            "Transferring CSV…",
+            if import.is_some() {
+                "Importing CSV…"
+            } else {
+                "Exporting rows…"
+            },
             w,
             cx,
             move || {

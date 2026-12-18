@@ -38,7 +38,7 @@ fn snapshot_copy_hashes_the_bytes_it_writes() {
         .unwrap()
         .unwrap();
     assert_eq!(snapshot, source);
-    assert_eq!(digest, format!("{:x}", Sha256::digest(&snapshot)));
+    assert_eq!(digest, crate::digest_hex(&Sha256::digest(&snapshot)));
 }
 
 #[test]
@@ -157,6 +157,7 @@ fn csv_transfers_preserve_full_data_and_report_partial_commits() {
         let cancel = AtomicBool::new(false);
         let export = ExportRequest {
             database: db.clone(),
+            schema: None,
             table: source.clone(),
             path: path.to_string_lossy().into_owned(),
             filter: "".into(),
@@ -177,6 +178,7 @@ fn csv_transfers_preserve_full_data_and_report_partial_commits() {
         conn.query_drop("SET @harbor_export_id = 1").unwrap();
         let filtered = ExportRequest {
             database: db.clone(),
+            schema: None,
             table: source.clone(),
             path: dir
                 .path()
@@ -197,6 +199,7 @@ fn csv_transfers_preserve_full_data_and_report_partial_commits() {
         );
         let request = ImportRequest {
             database: db.clone(),
+            schema: None,
             table: destination.clone(),
             path: export.path.clone(),
             fingerprint: preview.fingerprint,
@@ -274,6 +277,7 @@ fn csv_transfers_preserve_full_data_and_report_partial_commits() {
         let preview = preview_csv(&path).unwrap();
         let mut request = ImportRequest {
             database: db.clone(),
+            schema: None,
             table: destination.clone(),
             path: export.path.clone(),
             fingerprint: preview.fingerprint,
@@ -368,6 +372,7 @@ fn csv_rolls_back_all_statements_in_a_split_batch() {
         drop(writer);
         let request = ImportRequest {
             database: database.clone(),
+            schema: None,
             table: table.clone(),
             path: path.to_string_lossy().into_owned(),
             fingerprint: preview_csv(&path).unwrap().fingerprint,

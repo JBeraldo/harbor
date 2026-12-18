@@ -17,7 +17,7 @@ happens at operation boundaries. Protocol row iteration stays in the adapter.
   schema names. Both names participate in completion cache identity. A
   driver can use the interactive connection for every catalog read.
 - `Tables` handles page reads, definitions and change previews.
-  `ImportConnection` keeps CSV writes separate from console transactions.
+  `Writer` keeps CSV imports and grid writes separate from console transactions.
   Optional operations return `DatabaseError::Unsupported` by default.
 
 Profiles without a `backend` field default to `mysql`. The
@@ -40,6 +40,21 @@ later statement fails. The client exposes column names and text values on
 this path, so binary and JSON types have no special rendering. Catalog queries
 bind schema names separately and use the interactive connection to see the
 current search path and uncommitted objects.
+
+The [table browser](../../crates/harbor-core/src/driver/postgres/tables.rs)
+stores the explorer schema separately from the connected database in each
+tab. Page reads, structure, definitions and diagrams use that schema even
+after a search path change. Pages use a single prepared SELECT with bounded
+text previews, an extra row for pagination and bound foreign key values.
+The catalog supplies JSON and binary type information. For primary-key
+rows, the grid records the table OID, transaction ID (`xmin`) and tuple
+location (`ctid`). An isolated writer locks each source row and checks
+that identity before updating, deleting or copying it. Each CSV batch
+runs in its own transaction. Table and console exports stream full values
+to a temporary file. PostgreSQL backups use `pg_dump` and restores use
+`psql` with a temporary password file and the profile's TLS settings.
+Table DDL previews reconstruct columns and constraints from the catalogs.
+View definitions use `pg_get_viewdef`.
 
 The transaction probe compares the server's transaction and statement start
 times in a separate simple query. A failed transaction returns SQLSTATE
@@ -64,9 +79,12 @@ combine read-only open flags, SQLite's `query_only` setting and a single-read
 SQL policy. Writable connections enable foreign keys by default.
 
 The table browser uses quoted identifiers, bound values and offset pagination.
-Writes go through the SQL console. Grid edits, isolated imports, table exports,
-streaming exports and backup tools remain unsupported. The console still
-spools results for cached CSV export. Run `cargo test --locked --workspace sqlite`
+The grid binds primary keys with their original storage classes and checks
+a digest of each complete row inside an immediate transaction. Grid writes
+and CSV batches refuse to start while the console has an open transaction.
+Table and query exports stream through the shared writer. Native SQLite
+backup and restore operate on the complete main database, including
+private in-memory connections. Run `cargo test --locked --workspace sqlite`
 to exercise the driver and UI without a database server.
 
 ### Required behavior for every backend
@@ -88,8 +106,8 @@ to exercise the driver and UI without a database server.
 | Table browsing and previews | Implement `Connection::tables` with a `Tables` reader. | Unsupported |
 | Database switching | Implement `Connection::select_database` when switching in place is safe. | Unsupported |
 | Exports | Implement `Connection::export` for tables and `Connection::stream` for eligible SQL. | Unsupported |
-| Isolated writes | Implement `Driver::open_import` for CSV and `Driver::apply_changes` for grid edits. Keep both outside console transactions. | Unsupported |
-| Backup and restore | Implement `Driver::database_file` for the supported directions and options. | Unsupported |
+| Isolated writes | Supply a `Writer` via `Driver::open_writer` or implement `Connection::writer` with an idle transaction check. | Unsupported |
+| Backup and restore | Use `Driver::database_file` for external tools or `Connection::database_file` for native backup APIs. | Unsupported |
 
 ### Adding another backend
 
@@ -121,8 +139,9 @@ cancellation and connection loss. Live protocol behavior needs separate tests.
 A console, a table read and a table export must see the same uncommitted rows,
 current database and session variables. Harbor serializes these operations on
 one connection. GPUI schedules blocking work on its background executor.
-Grid writes and CSV imports use separate connections so their commits cannot
-commit the console transaction.
+Grid writes and CSV imports on network servers use separate connections so
+their commits cannot commit the console transaction. SQLite uses the locked
+session connection to preserve in-memory databases and rejects nested writes.
 
 The runtime benchmark compares two persistent connections running `SELECT 1`.
 One caller takes a mutex directly. The other sends a request through a bounded

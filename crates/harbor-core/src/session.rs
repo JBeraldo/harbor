@@ -87,6 +87,9 @@ impl DatabaseSession {
     pub fn read_only_query(&self, sql: &str) -> bool {
         self.driver.read_only_query(sql)
     }
+    pub fn streamable_query(&self, sql: &str) -> bool {
+        self.driver.streamable_query(sql).unwrap_or(false)
+    }
     pub fn transaction_sql(&self, command: TransactionCommand) -> &'static str {
         self.driver.transaction_sql(command)
     }

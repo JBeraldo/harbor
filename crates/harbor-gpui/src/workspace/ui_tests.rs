@@ -550,3 +550,114 @@ async fn saved_draft_waits_for_its_profile_and_follows_the_table_across_tab_ids(
         .await;
     }
 }
+
+#[gpui_kit::test]
+#[ignore = "requires disposable POSTGRES_TEST_URL"]
+async fn postgres_explorer_opens_tables_and_views_in_the_grid(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestAppContextExt;
+    use std::time::Duration;
+
+    let connection = crate::postgres_test_connection();
+    let db = connection.database.clone().unwrap();
+    let session = connection.session.clone();
+    let schema = format!("ui.grid.{}", uuid::Uuid::new_v4().simple());
+    let setup = connection
+        .session
+        .begin_query("setup".into())
+        .unwrap()
+        .execute(&format!(
+            r#"CREATE SCHEMA "{schema}";
+           SET search_path TO "{schema}";
+           CREATE TABLE items(id int PRIMARY KEY, name text);
+           INSERT INTO items VALUES (1,'b'),(2,'a');
+           CREATE VIEW names AS SELECT name FROM items;"#
+        ))
+        .unwrap();
+    assert!(setup.batch.error.is_none(), "{:?}", setup.batch.error);
+    cx.update(crate::init);
+    let mut workspace = None;
+    let handle = cx.add_window(|w, cx| {
+        let view = cx.new(|cx| Workspace::new(false, w, cx));
+        workspace = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.close_all_dialogs(cx);
+        workspace
+            .read(cx)
+            .explorer
+            .clone()
+            .update(cx, |e, cx| e.connected(connection, cx));
+    })
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    for (name, is_view) in [("items", false), ("names", true)] {
+        let id = gpui::SharedString::from(format!("table:{:?}", (&db, name)));
+        cx.wait_for(handle.into(), timeout, |w, _| {
+            w.try_find(id.clone()).is_some()
+        })
+        .await;
+        cx.update_window(handle.into(), |_, w, cx| w.double_click(id, cx))
+            .unwrap();
+        cx.wait_for(handle.into(), timeout, |_, cx| {
+            matches!(workspace.read(cx).active_tab(), Some(Tab::Table { view, .. }) if view.read(cx).spec().table == name && !view.read(cx).busy())
+        }).await;
+        cx.update_window(handle.into(), |_, w, cx| {
+            let Some(Tab::Table { view, .. }) = workspace.read(cx).active_tab() else {
+                unreachable!()
+            };
+            let spec = view.read(cx).spec();
+            assert_eq!(spec.schema.as_deref(), Some(schema.as_str()));
+            assert_eq!(spec.view, is_view);
+            assert!(w.find(("table-cell", 0usize)).visible());
+            assert!(w.find("where-input").visible());
+            assert!(w.find("page-tools").visible());
+            assert_eq!(w.try_find("add-row").is_none(), is_view);
+            assert!(w.try_find("apply-changes").is_none());
+            w.click(("col-header", 0usize), cx);
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), timeout, |_, cx| {
+            matches!(workspace.read(cx).active_tab(), Some(Tab::Table { view, .. }) if view.read(cx).spec().sort_column.is_some() && !view.read(cx).busy())
+        }).await;
+        if !is_view {
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                w.double_click(("table-cell", 1usize), cx);
+            })
+            .unwrap();
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                w.input("edited", cx);
+            })
+            .unwrap();
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                w.click("apply-changes", cx);
+            })
+            .unwrap();
+            cx.wait_for(handle.into(), timeout, |_, cx| !workspace.read(cx).busy(cx))
+                .await;
+            let rows = session
+                .begin_query("check".into())
+                .unwrap()
+                .execute("SELECT name FROM items WHERE name='edited'")
+                .unwrap();
+            assert_eq!(rows.batch.results[0].rows, [["edited"]]);
+        }
+        for action in ["structure", "ddl", "data"] {
+            cx.update_window(handle.into(), |_, w, cx| w.click(action, cx))
+                .unwrap();
+            cx.wait_for(handle.into(), timeout, |_, cx| !workspace.read(cx).busy(cx))
+                .await;
+        }
+    }
+    let cleanup = session
+        .begin_query("cleanup".into())
+        .unwrap()
+        .execute(&format!(r#"DROP SCHEMA "{schema}" CASCADE"#))
+        .unwrap();
+    assert!(cleanup.batch.error.is_none());
+}

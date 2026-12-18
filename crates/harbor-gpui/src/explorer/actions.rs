@@ -31,7 +31,27 @@ impl Object {
     }
 
     fn drop_sql(&self, engine: DatabaseEngine) -> Option<String> {
-        let pair = |db: &str, name: &str| format!("{}.{}", quote_ident(db), quote_ident(name));
+        let pair = |db: &str, name: &str| engine.qualified_name(db, name);
+        let quote_ident = |name: &str| engine.quote_identifier(name);
+        if !engine.is_mysql_family() {
+            match self {
+                Self::Database(_) | Self::Procedure(..) | Self::Function(..) | Self::Event(..) => {
+                    return None;
+                }
+                Self::Trigger(..) if engine == DatabaseEngine::Postgres => return None,
+                Self::Index(db, _, name) => return Some(format!("DROP INDEX {};", pair(db, name))),
+                Self::Constraint(db, table, name, _) => {
+                    return (engine == DatabaseEngine::Postgres).then(|| {
+                        format!(
+                            "ALTER TABLE {} DROP CONSTRAINT {};",
+                            pair(db, table),
+                            quote_ident(name)
+                        )
+                    });
+                }
+                _ => {}
+            }
+        }
         Some(match self {
             Self::Database(db) => format!("DROP DATABASE {};", quote_ident(db)),
             Self::Table(db, name) => format!("DROP TABLE {};", pair(db, name)),
@@ -79,10 +99,9 @@ pub(super) fn menu(
     let Some(engine) = engine else {
         return menu;
     };
-    if !engine.is_mysql_family() {
-        return menu;
-    }
-    if alter::available(&object) {
+    if (engine.is_mysql_family() && alter::available(&object))
+        || (!engine.is_mysql_family() && matches!(object, Object::Table(..) | Object::Column(..)))
+    {
         let target = object.clone();
         menu = menu.item(
             item(owner, "Alter…", move |this, window, cx| {
@@ -92,10 +111,15 @@ pub(super) fn menu(
         );
     }
     if let Object::Table(db, table) = &object {
-        let sql = format!("TRUNCATE TABLE {}.{};", quote_ident(db), quote_ident(table));
+        let (label, command) = if engine == DatabaseEngine::Sqlite {
+            ("Delete all rows…", "DELETE FROM")
+        } else {
+            ("Truncate…", "TRUNCATE TABLE")
+        };
+        let sql = format!("{command} {};", engine.qualified_name(db, table));
         let target = object.clone();
         menu = menu.item(
-            item(owner, "Truncate…", move |this, window, cx| {
+            item(owner, label, move |this, window, cx| {
                 this.confirm_action(target.clone(), sql.clone(), window, cx)
             })
             .disabled(busy),
@@ -126,7 +150,7 @@ impl Explorer {
         let Some(connection) = self.connection.as_ref().cloned() else {
             return;
         };
-        if !connection.info.engine.is_mysql_family() || connection.session.read_only() {
+        if connection.session.read_only() {
             return;
         }
         self.selecting = true;
@@ -212,7 +236,16 @@ impl Explorer {
                                         }
                                         this.catalogs.remove(db);
                                     } else {
-                                        this.load(object.database().to_owned(), false, cx);
+                                        let database =
+                                            if connection.info.engine == DatabaseEngine::Postgres {
+                                                connection
+                                                    .database
+                                                    .as_deref()
+                                                    .unwrap_or(object.database())
+                                            } else {
+                                                object.database()
+                                            };
+                                        this.load(database.to_owned(), false, cx);
                                     }
                                 }
                             }
@@ -246,6 +279,17 @@ mod tests {
         assert_eq!(
             check.drop_sql(DatabaseEngine::MariaDb).unwrap(),
             "ALTER TABLE `db`.`t` DROP CONSTRAINT `ck`;"
+        );
+        assert_eq!(
+            check.drop_sql(DatabaseEngine::Postgres).unwrap(),
+            r#"ALTER TABLE "db"."t" DROP CONSTRAINT "ck";"#
+        );
+        assert!(check.drop_sql(DatabaseEngine::Sqlite).is_none());
+        assert_eq!(
+            Object::Index("main".into(), "t".into(), "a\"b".into())
+                .drop_sql(DatabaseEngine::Sqlite)
+                .unwrap(),
+            r#"DROP INDEX "main"."a""b";"#
         );
         assert!(!alter::available(&Object::Trigger(
             "db".into(),

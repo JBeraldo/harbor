@@ -61,6 +61,7 @@ pub(crate) fn filter_table_page(
         &metadata,
         TablePageQuery {
             database,
+            schema: None,
             table,
             filter_expression,
             sort_column,
@@ -109,6 +110,7 @@ impl PageCursor {
 
 pub struct TablePageQuery<'a> {
     pub database: &'a str,
+    pub schema: Option<&'a str>,
     pub table: &'a str,
     pub filter_expression: Option<&'a str>,
     pub sort_column: Option<&'a str>,
@@ -117,6 +119,15 @@ pub struct TablePageQuery<'a> {
     pub offset: u64,
     pub equality_filters: &'a [EqualityFilter],
     pub cursor: Option<&'a PageCursor>,
+}
+
+impl<'a> TablePageQuery<'a> {
+    pub(crate) fn namespace(&self) -> crate::driver::Namespace<'a> {
+        crate::driver::Namespace {
+            database: Some(self.database),
+            schema: self.schema,
+        }
+    }
 }
 
 pub fn read_table_page(

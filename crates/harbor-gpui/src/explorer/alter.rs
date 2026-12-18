@@ -314,6 +314,7 @@ struct Field {
     control: Control,
 }
 struct AlterDialog {
+    engine: DatabaseEngine,
     object: Object,
     fields: Vec<Field>,
     original: Values,
@@ -476,6 +477,12 @@ impl AlterDialog {
             };
         let list = |s: &str| s.split(',').map(str::to_owned).collect::<Vec<_>>();
         let name = object_name(&self.object).to_owned();
+        if !engine.is_mysql_family() {
+            add("Name", name, "", vec![]);
+            self.fields = rows;
+            self.original = self.values.clone();
+            return;
+        }
         let first = data.remove("first").unwrap_or_default();
         let second = data.remove("second").unwrap_or_default();
         match &self.object {
@@ -600,6 +607,25 @@ impl AlterDialog {
         let changed = |k: &str| v.get(k) != self.original.get(k);
         if v == &self.original {
             return Err("No changes to preview.".into());
+        }
+        if !self.engine.is_mysql_family() {
+            let name = v["Name"].trim();
+            if name.is_empty() || name.contains('\0') {
+                return Err("Enter a valid name.".into());
+            }
+            let name = self.engine.quote_identifier(name);
+            return match &self.object {
+                Object::Table(db, table) => Ok(format!(
+                    "ALTER TABLE {} RENAME TO {name};",
+                    self.engine.qualified_name(db, table)
+                )),
+                Object::Column(db, table, column) => Ok(format!(
+                    "ALTER TABLE {} RENAME COLUMN {} TO {name};",
+                    self.engine.qualified_name(db, table),
+                    self.engine.quote_identifier(column)
+                )),
+                _ => Err("Choose a table or column.".into()),
+            };
         }
         use Operation::*;
         let mut changes = vec![];
@@ -734,6 +760,7 @@ pub(super) fn open(
     };
     let owner = cx.weak_entity();
     let panel = cx.new(|_| AlterDialog {
+        engine,
         object: object.clone(),
         fields: vec![],
         original: Values::new(),
@@ -744,6 +771,9 @@ pub(super) fn open(
     });
     let reader = session.clone();
     let task = cx.background_spawn(async move {
+        if !engine.is_mysql_family() {
+            return Ok(Values::new());
+        }
         if let Object::Column(db, table, column) = object {
             let ddl = reader.table_ddl(&db, &table).map_err(|e| e.to_string())?;
             let mut data = column_values(&ddl, &column)?;

@@ -66,7 +66,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p harbor-core driver::postgres -- --include-ignored
+      - name: Install desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfreetype6-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev
+      - run: cargo test --locked --workspace postgres -- --include-ignored
 
   gpui:
     runs-on: macos-latest
@@ -84,6 +88,6 @@ jobs:
             --bind-address=127.0.0.1 --port=3307 --mysqlx=OFF \
             --socket="$RUNNER_TEMP/harbor.sock" --log-error="$data/server.log"
           "$bin/mysql" --no-defaults -h 127.0.0.1 -P 3307 -u root -e 'CREATE DATABASE harbor_test'
-      - run: cargo test --locked -p harbor-gpui -- --include-ignored --skip postgres_console
+      - run: cargo test --locked -p harbor-gpui -- --include-ignored --skip postgres_console --skip postgres_explorer
         env:
           MYSQL_TEST_URL: mysql://root@127.0.0.1:3307/harbor_test

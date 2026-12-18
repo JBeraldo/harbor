@@ -24,52 +24,74 @@ struct Form {
     choices: Vec<(&'static str, &'static [&'static str], usize)>,
 }
 
-use harbor_core::sql::quote_identifier as q;
-
-fn target(spec: &TableSpec) -> String {
-    format!("{}.{}", q(&spec.database), q(&spec.table))
-}
-fn identifiers(list: &str) -> Result<String, String> {
+fn identifiers(engine: DatabaseEngine, list: &str) -> Result<String, String> {
     list.split(',')
         .map(|item| {
             if item.trim().is_empty() {
                 Err("Enter comma-separated column names.".to_string())
             } else {
-                Ok(q(item.trim()))
+                Ok(engine.quote_identifier(item.trim()))
             }
         })
         .collect::<Result<Vec<_>, _>>()
         .map(|items| items.join(", "))
 }
 
-fn template(spec: &TableSpec, metadata: &TableMetadata, insert: bool) -> String {
-    let target = target(spec);
+fn template(
+    engine: DatabaseEngine,
+    spec: &TableSpec,
+    metadata: &TableMetadata,
+    insert: bool,
+) -> String {
+    let target = engine.qualified_name(spec.qualifier(), &spec.table);
     let columns = metadata
         .columns
         .iter()
-        .filter(|c| {
-            !insert || (!generated(c) && !c.extra.to_ascii_lowercase().contains("auto_increment"))
-        })
-        .map(|c| q(&c.name))
+        .filter(|c| !insert || (!generated(c) && !harbor_core::table::row_ops::automatic(c)))
+        .map(|c| engine.quote_identifier(&c.name))
         .collect::<Vec<_>>();
     let names = columns.join(", ");
     if !insert {
-        format!("SELECT {names}\nFROM {target}\nLIMIT 500;")
-    } else if columns.is_empty() {
-        format!("INSERT INTO {target} () VALUES ();")
-    } else {
-        format!(
-            "-- Replace each ? with a value, or bind parameters in your application.\nINSERT INTO {target} ({names})\nVALUES ({});",
-            vec!["?"; columns.len()].join(", ")
-        )
+        return format!("SELECT {names}\nFROM {target}\nLIMIT 500;");
     }
+    if columns.is_empty() {
+        let defaults = if engine.is_mysql_family() {
+            "() VALUES ()"
+        } else {
+            "DEFAULT VALUES"
+        };
+        return format!("INSERT INTO {target} {defaults};");
+    }
+    let placeholders = (1..=columns.len())
+        .map(|i| {
+            if engine == DatabaseEngine::Postgres {
+                format!("${i}")
+            } else {
+                "?".to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "-- Replace the placeholders with values, or bind parameters in your application.\nINSERT INTO {target} ({names})\nVALUES ({placeholders});"
+    )
 }
 
-fn alter(spec: &TableSpec, clause: &str) -> String {
-    format!("ALTER TABLE {}\n  {clause};", target(spec))
+fn alter(engine: DatabaseEngine, spec: &TableSpec, clause: &str) -> String {
+    format!(
+        "ALTER TABLE {}\n  {clause};",
+        engine.qualified_name(spec.qualifier(), &spec.table)
+    )
 }
 
-fn clause(section: Section, fields: &BTreeMap<&str, String>) -> Result<String, String> {
+fn schema_sql(
+    engine: DatabaseEngine,
+    spec: &TableSpec,
+    section: Section,
+    fields: &BTreeMap<&str, String>,
+) -> Result<String, String> {
+    let q = |name: &str| engine.quote_identifier(name);
+    let identifiers = |names: &str| identifiers(engine, names);
     let get = |key: &str| fields.get(key).map_or("", |v| v.trim());
     let required = |key: &str| {
         if get(key).is_empty() {
@@ -79,7 +101,7 @@ fn clause(section: Section, fields: &BTreeMap<&str, String>) -> Result<String, S
         }
     };
     let name = || required("Name").map(q);
-    match section {
+    let clause = match section {
         Section::Options => {
             let mut parts = vec![];
             for (field, keyword) in [
@@ -140,20 +162,33 @@ fn clause(section: Section, fields: &BTreeMap<&str, String>) -> Result<String, S
             if parts.is_empty() {
                 return Err("Enter at least one option to change.".into());
             }
-            Ok(parts.join(",\n  "))
+            parts.join(",\n  ")
         }
-        Section::Checks => Ok(format!(
+        Section::Checks => format!(
             "ADD CONSTRAINT {} CHECK ({})",
             name()?,
             required("Expression")?
-        )),
+        ),
         Section::Indexes => {
             let columns = identifiers(get("Columns"))?;
             let kind = get("Type");
             if kind == "PRIMARY KEY" {
-                Ok(format!("ADD PRIMARY KEY ({columns})"))
+                format!("ADD PRIMARY KEY ({columns})")
+            } else if !engine.is_mysql_family() {
+                let (index, table) = if engine == DatabaseEngine::Sqlite {
+                    (
+                        engine.qualified_name(spec.qualifier(), required("Name")?),
+                        q(&spec.table),
+                    )
+                } else {
+                    (
+                        name()?,
+                        engine.qualified_name(spec.qualifier(), &spec.table),
+                    )
+                };
+                return Ok(format!("CREATE {kind} {index} ON {table} ({columns});"));
             } else {
-                Ok(format!("ADD {kind} {} ({columns})", name()?))
+                format!("ADD {kind} {} ({columns})", name()?)
             }
         }
         Section::ForeignKeys => {
@@ -162,23 +197,34 @@ fn clause(section: Section, fields: &BTreeMap<&str, String>) -> Result<String, S
             if local.split(',').count() != remote.split(',').count() {
                 return Err("The number of local and referenced columns must match.".into());
             }
-            Ok(format!(
+            format!(
                 "ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}.{} ({}) ON UPDATE {} ON DELETE {}",
                 name()?,
                 identifiers(local)?,
-                q(required("Referenced database")?),
+                q(required(if engine == DatabaseEngine::Postgres {
+                    "Referenced schema"
+                } else {
+                    "Referenced database"
+                })?),
                 q(required("Referenced table")?),
                 identifiers(remote)?,
                 get("On update"),
                 get("On delete")
-            ))
+            )
         }
-        Section::Columns => Err("Select a schema operation.".into()),
-    }
+        Section::Columns => format!("ADD COLUMN {} {}", name()?, required("Definition")?),
+    };
+    Ok(alter(engine, spec, &clause))
 }
 
 impl Form {
-    fn new(section: Section, database: &str, w: &mut Window, cx: &mut Context<TableView>) -> Self {
+    fn new(
+        section: Section,
+        engine: DatabaseEngine,
+        database: &str,
+        w: &mut Window,
+        cx: &mut Context<TableView>,
+    ) -> Self {
         const RULES: &[&str] = &[
             "RESTRICT",
             "CASCADE",
@@ -188,7 +234,7 @@ impl Form {
         ];
         let mut choices: Vec<(&'static str, &'static [&'static str], usize)> = vec![];
         let labels = match section {
-            Section::Columns => vec![],
+            Section::Columns => vec!["Name", "Definition"],
             Section::Options => {
                 choices.extend([
                     ("Convert existing text columns", &["No", "Yes"][..], 0),
@@ -220,13 +266,17 @@ impl Form {
             Section::Indexes => {
                 choices.push((
                     "Type",
-                    &[
-                        "INDEX",
-                        "UNIQUE INDEX",
-                        "PRIMARY KEY",
-                        "FULLTEXT INDEX",
-                        "SPATIAL INDEX",
-                    ],
+                    match engine {
+                        DatabaseEngine::Sqlite => &["INDEX", "UNIQUE INDEX"],
+                        DatabaseEngine::Postgres => &["INDEX", "UNIQUE INDEX", "PRIMARY KEY"],
+                        _ => &[
+                            "INDEX",
+                            "UNIQUE INDEX",
+                            "PRIMARY KEY",
+                            "FULLTEXT INDEX",
+                            "SPATIAL INDEX",
+                        ],
+                    },
                     0,
                 ));
                 vec!["Name", "Columns"]
@@ -237,7 +287,11 @@ impl Form {
                 vec![
                     "Name",
                     "Columns",
-                    "Referenced database",
+                    if engine == DatabaseEngine::Postgres {
+                        "Referenced schema"
+                    } else {
+                        "Referenced database"
+                    },
                     "Referenced table",
                     "Referenced columns",
                 ]
@@ -247,7 +301,7 @@ impl Form {
         let fields = labels
             .into_iter()
             .map(|key| {
-                let value = if key == "Referenced database" {
+                let value = if matches!(key, "Referenced database" | "Referenced schema") {
                     database.to_owned()
                 } else {
                     String::new()
@@ -270,7 +324,13 @@ impl Form {
             .collect();
         Self { fields, choices }
     }
-    fn build(&self, section: Section, cx: &App) -> Result<String, String> {
+    fn build(
+        &self,
+        section: Section,
+        engine: DatabaseEngine,
+        spec: &TableSpec,
+        cx: &App,
+    ) -> Result<String, String> {
         let values = self
             .fields
             .iter()
@@ -281,7 +341,7 @@ impl Form {
                     .map(|(label, choices, i)| (*label, choices[*i].to_owned())),
             )
             .collect();
-        clause(section, &values)
+        schema_sql(engine, spec, section, &values)
     }
 }
 
@@ -299,7 +359,12 @@ fn empty_schema_section(cx: &App, title: &'static str, description: &'static str
 impl TableView {
     pub(super) fn generate(&self, insert: bool, cx: &mut Context<Self>) {
         if let Some(meta) = &self.metadata {
-            cx.emit(Event::NewConsole(template(&self.spec, meta, insert)));
+            cx.emit(Event::NewConsole(template(
+                self.connection.info.engine,
+                &self.spec,
+                meta,
+                insert,
+            )));
         }
     }
     pub(super) fn show_structure(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -318,7 +383,7 @@ impl TableView {
             "Loading structure…",
             w,
             cx,
-            move || session.table_structure(&spec.database, &spec.table),
+            move || session.table_structure(spec.namespace(), &spec.table),
             |this, structure, _, cx| {
                 this.cursors.clear();
                 // The previous grid may have a different schema. Load a fresh page on return.
@@ -409,10 +474,15 @@ impl TableView {
                             if let Some(schema) = &this.schema
                                 && let Some(form) = &schema.form
                             {
-                                match form.build(schema.section, cx) {
-                                    Ok(clause) => {
+                                match form.build(
+                                    schema.section,
+                                    this.connection.info.engine,
+                                    &this.spec,
+                                    cx,
+                                ) {
+                                    Ok(sql) => {
                                         this.error.clear();
-                                        cx.emit(Event::NewConsole(alter(&this.spec, &clause)));
+                                        cx.emit(Event::NewConsole(sql));
                                     }
                                     Err(e) => this.error = e,
                                 }
@@ -455,9 +525,8 @@ impl TableView {
                     .child(hint(cx, summary)),
             )
             .when_some(
-                drop.filter(|_| self.connection.info.engine.is_mysql_family()),
-                |v, clause| {
-                    let sql = alter(&self.spec, &clause);
+                drop.filter(|_| !self.spec.view && !self.connection.session.read_only()),
+                |v, sql| {
                     v.child(
                         Button::new(("remove-object", i))
                             .small()
@@ -473,6 +542,9 @@ impl TableView {
     }
 
     pub(super) fn schema_view(&self, schema: &Schema, cx: &mut Context<Self>) -> gpui::Div {
+        let engine = self.connection.info.engine;
+        let q = |s: &str| engine.quote_identifier(s);
+        let alter = |s: &str| alter(engine, &self.spec, s);
         let nav = row()
             .id("structure-tabs")
             .py_2()
@@ -488,9 +560,14 @@ impl TableView {
                     (Section::Checks, "Checks"),
                 ]
                 .into_iter()
-                .filter(|(section, _)| {
-                    self.connection.info.engine.is_mysql_family()
-                        || !matches!(section, Section::Options | Section::Checks)
+                .filter(|(section, _)| match section {
+                    Section::Options => {
+                        !self.spec.view && self.connection.info.engine.is_mysql_family()
+                    }
+                    Section::Checks => {
+                        !self.spec.view && self.connection.info.engine != DatabaseEngine::Sqlite
+                    }
+                    _ => true,
                 })
                 .map(|(section, label)| {
                     btn(label, label)
@@ -499,8 +576,15 @@ impl TableView {
                         .on_click(cx.listener(move |this, _, w, cx| {
                             if let Some(schema) = &mut this.schema {
                                 schema.section = section;
-                                schema.form = (section == Section::Options)
-                                    .then(|| Form::new(section, &this.spec.database, w, cx));
+                                schema.form = (section == Section::Options).then(|| {
+                                    Form::new(
+                                        section,
+                                        this.connection.info.engine,
+                                        this.spec.qualifier(),
+                                        w,
+                                        cx,
+                                    )
+                                });
                                 this.error.clear();
                                 cx.notify();
                             }
@@ -522,7 +606,11 @@ impl TableView {
         let details = schema.details.as_ref();
         if let Some(meta) = &self.metadata {
             let (title, description, add) = match schema.section {
-                Section::Columns => ("Columns", format!("{} columns", meta.columns.len()), None),
+                Section::Columns => (
+                    "Columns",
+                    format!("{} columns", meta.columns.len()),
+                    Some("Add column"),
+                ),
                 Section::Options => (
                     "Table options",
                     "Current settings and table options".into(),
@@ -560,7 +648,9 @@ impl TableView {
                     .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
                     .child(hint(cx, description)),
             );
-            if self.connection.info.engine.is_mysql_family()
+            if !self.spec.view
+                && !self.connection.session.read_only()
+                && !(engine == DatabaseEngine::Sqlite && schema.section == Section::ForeignKeys)
                 && let Some(label) = add
                 && schema.form.is_none()
             {
@@ -570,8 +660,13 @@ impl TableView {
                         .disabled(self.busy())
                         .on_click(cx.listener(|this, _, w, cx| {
                             if let Some(schema) = &mut this.schema {
-                                schema.form =
-                                    Some(Form::new(schema.section, &this.spec.database, w, cx));
+                                schema.form = Some(Form::new(
+                                    schema.section,
+                                    this.connection.info.engine,
+                                    this.spec.qualifier(),
+                                    w,
+                                    cx,
+                                ));
                                 cx.notify();
                             }
                         })),
@@ -726,16 +821,29 @@ impl TableView {
                                 d.algorithm, d.comment
                             ))
                         );
-                        let drop = if index.name == "PRIMARY" {
-                            "DROP PRIMARY KEY".into()
+                        let drop = if engine.is_mysql_family() {
+                            Some(alter(&if index.name == "PRIMARY" {
+                                "DROP PRIMARY KEY".into()
+                            } else {
+                                format!("DROP INDEX {}", q(&index.name))
+                            }))
+                        } else if index.name == "PRIMARY"
+                            || index.name == "\"PRIMARY\""
+                            || (engine == DatabaseEngine::Sqlite
+                                && index.name.starts_with("sqlite_autoindex_"))
+                        {
+                            None
                         } else {
-                            format!("DROP INDEX {}", q(&index.name))
+                            Some(format!(
+                                "DROP INDEX {};",
+                                engine.qualified_name(self.spec.qualifier(), &index.name)
+                            ))
                         };
                         content = content.child(self.schema_item(
                             i,
                             index.name.clone(),
                             summary,
-                            Some(drop),
+                            drop,
                             cx,
                         ));
                     }
@@ -757,7 +865,7 @@ impl TableView {
                         let summary = format!(
                             "{} → {}.{} ({})   {rules}",
                             fk.columns.join(", "),
-                            fk.referenced_database,
+                            fk.referenced_qualifier(),
                             fk.referenced_table,
                             fk.referenced_columns.join(", ")
                         );
@@ -765,7 +873,13 @@ impl TableView {
                             i,
                             fk.name.clone(),
                             summary,
-                            Some(format!("DROP FOREIGN KEY {}", q(&fk.name))),
+                            match engine {
+                                DatabaseEngine::Sqlite => None,
+                                DatabaseEngine::Postgres => {
+                                    Some(alter(&format!("DROP CONSTRAINT {}", q(&fk.name))))
+                                }
+                                _ => Some(alter(&format!("DROP FOREIGN KEY {}", q(&fk.name)))),
+                            },
                             cx,
                         ));
                     }
@@ -782,16 +896,12 @@ impl TableView {
                             ));
                         }
                         for (i, check) in d.checks.iter().enumerate() {
-                            let kind = if self.connection.info.engine == DatabaseEngine::MariaDb {
-                                "CONSTRAINT"
-                            } else {
-                                "CHECK"
-                            };
+                            let kind = engine.drop_check_keyword();
                             content = content.child(self.schema_item(
                                 i,
                                 check.name.clone(),
                                 check.clause.clone(),
-                                Some(format!("DROP {kind} {}", q(&check.name))),
+                                Some(alter(&format!("DROP {kind} {}", q(&check.name)))),
                                 cx,
                             ));
                         }
@@ -807,14 +917,82 @@ impl TableView {
 mod tests {
     use super::*;
     #[test]
+    fn postgres_templates_quote_the_schema_and_skip_identity_columns() {
+        use harbor_core::table::metadata::ColumnInfo;
+        let spec = TableSpec {
+            database: "app".into(),
+            schema: Some("a.b".into()),
+            table: "t".into(),
+            ..Default::default()
+        };
+        let mut meta = TableMetadata::default();
+        for (name, extra) in [
+            ("id", "GENERATED ALWAYS AS IDENTITY"),
+            ("a\"b", ""),
+            ("other", ""),
+        ] {
+            meta.columns.push(ColumnInfo {
+                name: name.into(),
+                extra: extra.into(),
+                nullable: false,
+                column_type: "integer".into(),
+                default_value: None,
+            });
+        }
+        let sql = template(DatabaseEngine::Postgres, &spec, &meta, true);
+        assert!(
+            sql.ends_with("INSERT INTO \"a.b\".\"t\" (\"a\"\"b\", \"other\")\nVALUES ($1, $2);")
+        );
+        assert!(
+            template(DatabaseEngine::Postgres, &spec, &meta, false).starts_with("SELECT \"id\"")
+        );
+    }
+
+    #[test]
+    fn schema_indexes_use_dialect_qualification() {
+        let spec = TableSpec {
+            database: "main".into(),
+            table: "items".into(),
+            ..Default::default()
+        };
+        let fields = BTreeMap::from([
+            ("Type", "INDEX".into()),
+            ("Name", "i".into()),
+            ("Columns", "a,b".into()),
+        ]);
+        assert_eq!(
+            schema_sql(DatabaseEngine::Sqlite, &spec, Section::Indexes, &fields).unwrap(),
+            r#"CREATE INDEX "main"."i" ON "items" ("a", "b");"#
+        );
+        assert_eq!(
+            schema_sql(DatabaseEngine::Postgres, &spec, Section::Indexes, &fields).unwrap(),
+            r#"CREATE INDEX "i" ON "main"."items" ("a", "b");"#
+        );
+    }
+
+    #[test]
     fn option_numbers_are_lossless_and_tokens_are_validated() {
         let mut form = BTreeMap::from([("Next auto-increment", "18446744073709551615".into())]);
         assert_eq!(
-            clause(Section::Options, &form).unwrap(),
-            "AUTO_INCREMENT = 18446744073709551615"
+            schema_sql(
+                DatabaseEngine::MySql,
+                &TableSpec::default(),
+                Section::Options,
+                &form
+            )
+            .unwrap(),
+            "ALTER TABLE ``.``\n  AUTO_INCREMENT = 18446744073709551615;"
         );
         form.insert("Engine", "x; DROP".into());
-        assert!(clause(Section::Options, &form).is_err());
+        assert!(
+            schema_sql(
+                DatabaseEngine::MySql,
+                &TableSpec::default(),
+                Section::Options,
+                &form
+            )
+            .is_err()
+        );
     }
     #[test]
     fn index_names_and_columns_are_quoted() {
@@ -824,8 +1002,14 @@ mod tests {
             ("Columns", "a, first name".into()),
         ]);
         assert_eq!(
-            clause(Section::Indexes, &form).unwrap(),
-            "ADD UNIQUE INDEX `idx``name` (`a`, `first name`)"
+            schema_sql(
+                DatabaseEngine::MySql,
+                &TableSpec::default(),
+                Section::Indexes,
+                &form
+            )
+            .unwrap(),
+            "ALTER TABLE ``.``\n  ADD UNIQUE INDEX `idx``name` (`a`, `first name`);"
         );
     }
     #[test]
@@ -835,9 +1019,14 @@ mod tests {
             ("Referenced columns", "c".into()),
         ]);
         assert!(
-            clause(Section::ForeignKeys, &form)
-                .unwrap_err()
-                .contains("must match")
+            schema_sql(
+                DatabaseEngine::MySql,
+                &TableSpec::default(),
+                Section::ForeignKeys,
+                &form
+            )
+            .unwrap_err()
+            .contains("must match")
         );
     }
 }

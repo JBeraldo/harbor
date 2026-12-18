@@ -14,6 +14,7 @@ impl RowDraft {
         spec.equality_filters.is_empty()
             && self.profile == connection.profile_id
             && self.request.database == spec.database
+            && self.request.schema == spec.schema
             && self.request.table == spec.table
             && self.target == connection.session.recovery_target()
     }
@@ -50,7 +51,7 @@ impl TableView {
             .child(hint(cx, "Recovered table changes. Check for prior commits.").flex_1())
             .child(
                 btn("review-recovered", "Review changes")
-                    .disabled(busy || !self.connection.can_edit_rows())
+                    .disabled(busy || !self.connection.can_edit_rows(&self.spec))
                     .on_click(cx.listener(|this, _, w, cx| this.review(w, cx))),
             )
             .child(

@@ -252,8 +252,8 @@ impl Console {
             return;
         };
         let sql = self.selected_sql(cx);
-        if let Err(e) = sql::explain(&sql) {
-            return self.warn(e, cx);
+        if !conn.session.streamable_query(&sql) {
+            return self.warn("Choose one read-only SELECT or WITH query.", cx);
         }
         let safe = self.spreadsheet_safe;
         self.exporting = true;

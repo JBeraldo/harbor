@@ -89,7 +89,7 @@ async fn mount_table(
 }
 
 #[gpui_kit::test]
-async fn sqlite_browses_and_sorts_without_mysql_actions(cx: &mut TestAppContext) {
+async fn sqlite_browses_sorts_and_applies_inline_edits(cx: &mut TestAppContext) {
     use harbor_core::profiles::{ConnectionProfile, ProfileStore};
     let dir = tempfile::tempdir().unwrap();
     let store = ProfileStore::new(dir.path().join("profiles.json"));
@@ -116,8 +116,8 @@ async fn sqlite_browses_and_sorts_without_mysql_actions(cx: &mut TestAppContext)
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(view.read(cx).error.is_empty(), "{}", view.read(cx).error);
-        assert!(window.try_find("add-row").is_none());
-        assert!(window.try_find("table-more").is_none());
+        assert!(window.find("add-row").visible());
+        assert!(window.find("table-more").visible());
         window.click(("col-header", 1usize), cx);
     })
     .unwrap();
@@ -130,10 +130,23 @@ async fn sqlite_browses_and_sorts_without_mysql_actions(cx: &mut TestAppContext)
         assert_eq!(table.spec.sort_column.as_deref(), Some("name"));
         assert_eq!(table.data.as_ref().unwrap().rows[0][1], "a");
     });
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.double_click(("table-cell", 1usize), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).editing());
+        w.input("aaa", cx);
+    })
+    .unwrap();
+    click_actions(cx, handle, &view, &["apply-changes"]).await;
+    cx.update(|cx| assert_eq!(view.read(cx).data.as_ref().unwrap().rows[0][1], "aaa"));
     click_actions(cx, handle, &view, &["structure", "Indexes"]).await;
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("schema-add").is_none());
+        assert!(window.find("schema-add").visible());
         assert!(window.try_find("Options").is_none());
     })
     .unwrap();

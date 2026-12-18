@@ -248,7 +248,7 @@ pub(crate) fn hash_row(row: &Row) -> String {
             }
         }
     }
-    format!("{:x}", hasher.finalize())
+    crate::digest_hex(&hasher.finalize())
 }
 
 pub(crate) fn display_value(value: &Value, binary: bool) -> String {

@@ -224,6 +224,26 @@ mod tests {
         ))
         .unwrap();
         let catalog = session.explorer_catalog(&db).unwrap();
+        let page = session
+            .read_page(
+                crate::database::TablePageQuery {
+                    database: &db,
+                    schema: None,
+                    table: &view,
+                    filter_expression: None,
+                    sort_column: Some("id"),
+                    sort_descending: false,
+                    page_size: 50,
+                    offset: 0,
+                    equality_filters: &[],
+                    cursor: None,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(page.results.columns, ["id"]);
+        assert!(session.table_structure(&db, &view).unwrap().details.is_ok());
+        assert!(session.table_ddl(&db, &view).unwrap().contains("VIEW"));
         conn.query_drop(format!("DROP VIEW `{view}`")).unwrap();
         conn.query_drop(format!("DROP TABLE `{table}`")).unwrap();
         assert!(catalog.tables.contains(&table));

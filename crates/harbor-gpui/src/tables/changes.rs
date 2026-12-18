@@ -71,7 +71,7 @@ pub(super) enum ChangePanel {
 }
 
 fn modes(col: &ColumnInfo, duplicate: bool, primary: bool) -> Vec<Mode> {
-    let auto = col.extra.to_ascii_lowercase().contains("auto_increment");
+    let auto = row_ops::automatic(col);
     let mut modes = vec![];
     if duplicate && !auto && !primary {
         modes.push(Mode::Copy);
@@ -88,7 +88,7 @@ fn modes(col: &ColumnInfo, duplicate: bool, primary: bool) -> Vec<Mode> {
 
 impl TableView {
     fn editable(&self, r: usize, c: usize) -> bool {
-        if self.recovered.is_some() || !self.connection.can_edit_rows() {
+        if self.recovered.is_some() || !self.connection.can_edit_rows(&self.spec) {
             return false;
         }
         let Some(data) = &self.data else { return false };
@@ -176,7 +176,7 @@ impl TableView {
     }
 
     pub(super) fn toggle_delete(&mut self, rows: &[usize], cx: &mut Context<Self>) {
-        if self.locked() || !self.connection.can_edit_rows() {
+        if self.locked() || !self.connection.can_edit_rows(&self.spec) {
             return;
         }
         let Some(data) = &self.data else { return };
@@ -228,6 +228,7 @@ impl TableView {
         if truncated && let Some(source) = identity(d, r) {
             let request = CellRequest {
                 database: self.spec.database.clone(),
+                schema: self.spec.schema.clone(),
                 table: self.spec.table.clone(),
                 primary_key_columns: d.primary_key_columns.clone(),
                 source,
@@ -410,7 +411,7 @@ impl TableView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locked() || !self.connection.can_edit_rows() {
+        if self.locked() || !self.connection.can_edit_rows(&self.spec) {
             return;
         }
         let (Some(data), Some(meta)) = (&self.data, &self.metadata) else {

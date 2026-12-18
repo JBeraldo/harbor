@@ -433,35 +433,7 @@ mod database_ui_tests {
     #[gpui_kit::test]
     #[ignore = "requires disposable POSTGRES_TEST_URL"]
     async fn postgres_console_displays_rows_and_errors(cx: &mut TestAppContext) {
-        use harbor_core::profiles::{ConnectionProfile, ProfileStore};
-        use tokio_postgres::config::Host;
-        let config = std::env::var("POSTGRES_TEST_URL")
-            .unwrap()
-            .parse::<tokio_postgres::Config>()
-            .unwrap();
-        let Host::Tcp(host) = &config.get_hosts()[0] else {
-            panic!("Use a TCP test URL")
-        };
-        let ca = std::env::var("POSTGRES_TEST_CA").ok();
-        let profile: ConnectionProfile = serde_json::from_value(serde_json::json!({
-            "id": "pg", "name": "PostgreSQL", "backend": "postgres",
-            "host": host, "port": config.get_ports().first().copied().unwrap_or(5432),
-            "username": config.get_user().unwrap(), "database": config.get_dbname().unwrap(),
-            "tlsMode": if ca.is_some() { "required" } else { "disabledLocal" },
-            "tlsCaPath": ca.unwrap_or_default()
-        }))
-        .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let store = ProfileStore::new(dir.path().join("profiles.json"));
-        store.save_profile(profile, None, false).unwrap();
-        let password = String::from_utf8(config.get_password().unwrap_or_default().into()).unwrap();
-        let (session, info) = DatabaseSession::connect(&store, "pg", Some(password)).unwrap();
-        let connection = Connection {
-            profile_id: "pg".into(),
-            database: info.selected_database.clone(),
-            info: Arc::new(info),
-            session: Arc::new(session),
-        };
+        let connection = crate::postgres_test_connection();
         exercise_console(connection, cx).await;
     }
 

@@ -44,8 +44,9 @@ introducing a new layer solely to mirror the directory layout.
   updates in the client and database state transitions in the core.
 - Preserve the shared interactive connection for console queries, table reads
   and table exports so they observe the same transaction and session state.
-  Grid writes and CSV imports use isolated connections. Follow the runtime
-  decisions when changing cancellation or connection ownership.
+  Network drivers isolate grid writes and CSV imports on separate connections.
+  SQLite uses the locked, idle connection for file and in-memory databases.
+  Follow the runtime decisions when changing cancellation or connection ownership.
 - Treat caches as reloadable data. Invalidate them when their underlying state
   may have changed, and do not treat a cache as the source of truth for edits.
 - Keep recovery separate from execution: restoring a draft must not execute

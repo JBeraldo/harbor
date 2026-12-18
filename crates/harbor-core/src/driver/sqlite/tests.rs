@@ -209,3 +209,33 @@ fn cancellation_interrupts_running_sql_and_keeps_connection_usable() -> Result<(
     assert_eq!(next.batch.results[0].rows[0], ["42"]);
     Ok(())
 }
+
+#[test]
+fn sqlite_grid_and_native_backup_round_trip() -> Result<(), DatabaseError> {
+    let profile = ConnectionProfile::sqlite("local".into(), "Local".into(), ":memory:".into());
+    let session = Arc::new(connect(profile)?.0);
+    let run = |sql: &str| -> Result<(), DatabaseError> {
+        let batch = session.begin_query("setup".into())?.execute(sql)?.batch;
+        if let Some(e) = batch.error {
+            return Err(e);
+        }
+        Ok(())
+    };
+    run(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY,body TEXT CHECK(body <> 'bad')); INSERT INTO items(body) VALUES(replace(hex(zeroblob(300)), '0','a'));",
+    )?;
+    super::super::tests::exercise_grid(&session, "main", None)?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("backup.sqlite");
+    session.backup_database("main", &file, &BackupOptions::default())?;
+    run("BEGIN; DROP TABLE items;")?;
+    assert!(session.database_file("main", &file, true).is_err());
+    run("COMMIT")?;
+    session.database_file("main", &file, true)?;
+    assert_eq!(session.explorer_catalog("main")?.tables, ["items"]);
+    let bad = dir.path().join("bad.sqlite");
+    std::fs::write(&bad, [0xff; 512])?;
+    assert!(session.database_file("main", &bad, true).is_err());
+    run("SELECT * FROM items")?;
+    Ok(())
+}

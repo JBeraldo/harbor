@@ -1,4 +1,5 @@
 //! SQLite files and private in-memory databases share one live connection.
+mod backup;
 mod catalog;
 mod results;
 mod tables;
@@ -118,7 +119,7 @@ fn open(profile: &ConnectionProfile) -> Result<(SqliteDriver, Sqlite), DatabaseE
             production: profile.production,
             read_only: profile.read_only,
             timeout,
-            target: format!("{:x}", hash.finalize()),
+            target: crate::digest_hex(&hash.finalize()),
         },
         conn,
     ))
@@ -206,12 +207,50 @@ impl Driver for SqliteDriver {
     fn preserves_schema(&self, sql: &str) -> bool {
         self.read_only_query(sql)
     }
-    fn streamable_query(&self, _: &str) -> Result<bool, DatabaseError> {
-        Ok(false)
+    fn streamable_query(&self, sql: &str) -> Result<bool, DatabaseError> {
+        Ok(self.read_only_query(sql)
+            && crate::sql::sqlite_tokens(sql)?.first().is_some_and(|w| {
+                w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH")
+            }))
     }
 }
 
 impl Connection for Live {
+    fn database_file(
+        &mut self,
+        db: &str,
+        path: &Path,
+        restore: bool,
+        options: &BackupOptions,
+    ) -> Result<(), DatabaseError> {
+        self.backup_file(db, path, restore, options)
+    }
+    fn stream(
+        &mut self,
+        sql: &str,
+        path: &Path,
+        out: &mut File,
+        safe: bool,
+        cancel: &AtomicBool,
+    ) -> Result<u64, DatabaseError> {
+        self.stream_query(sql, path, out, safe, cancel)
+    }
+    fn export(
+        &mut self,
+        request: &ExportRequest,
+        cancel: &AtomicBool,
+        update: &mut dyn FnMut(Progress),
+    ) -> Result<Outcome, DatabaseError> {
+        self.export_selection(request, cancel, update)
+    }
+    fn writer(&mut self) -> Result<&mut dyn Writer, DatabaseError> {
+        if !self.conn.is_autocommit() {
+            return Err(DatabaseError::Transaction(
+                "Finish the SQLite console transaction before editing or importing.",
+            ));
+        }
+        Ok(self)
+    }
     fn interrupt(&self) -> Interrupt {
         // SQLite interrupts running statements only. Latch the request across
         // the gaps between statements until the next job attaches.

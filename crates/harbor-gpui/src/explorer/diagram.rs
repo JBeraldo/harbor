@@ -6,12 +6,13 @@ use std::{cell::Cell, rc::Rc};
 pub(super) fn open(
     connection: Connection,
     db: String,
+    namespace: Option<String>,
     initial: Option<String>,
     window: &mut Window,
     cx: &mut Context<Explorer>,
 ) {
-    let title = format!("Schema diagram · {db}");
-    let diagram = cx.new(|cx| Diagram::new(connection, db, initial, window, cx));
+    let title = format!("Schema diagram · {}", namespace.as_deref().unwrap_or(&db));
+    let diagram = cx.new(|cx| Diagram::new(connection, db, namespace, initial, window, cx));
     window.open_dialog(cx, move |dialog, window, cx| {
         crate::components::dialog_surface(dialog, cx)
             .title(title.clone())
@@ -80,7 +81,7 @@ impl Layout {
             }
             let mut links = vec![];
             for key in &info.foreign_keys {
-                if key.referenced_database == db
+                if key.referenced_qualifier() == db
                     && let Some(&parent) = ids.get(&key.referenced_table)
                 {
                     out.edges.push((index, parent));
@@ -163,6 +164,7 @@ impl Diagram {
     fn new(
         connection: Connection,
         db: String,
+        namespace: Option<String>,
         initial: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -174,8 +176,15 @@ impl Diagram {
             }
         })
         .detach();
-        let target = db.clone();
-        let task = cx.background_spawn(async move { connection.session.schema_metadata(&target) });
+        let target = namespace.clone().unwrap_or_else(|| db.clone());
+        let task = cx.background_spawn(async move {
+            connection
+                .session
+                .schema_metadata(harbor_core::session::Namespace {
+                    database: Some(&db),
+                    schema: namespace.as_deref(),
+                })
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -199,7 +208,7 @@ impl Diagram {
         })
         .detach();
         Self {
-            db,
+            db: target,
             schema: Schema::new(),
             chosen: Selection::new(),
             loading: true,

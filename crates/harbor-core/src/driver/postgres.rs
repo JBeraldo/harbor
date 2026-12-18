@@ -1,8 +1,11 @@
-//! PostgreSQL sessions use a single connection to a fixed database.
+//! PostgreSQL sessions keep one interactive connection to a fixed database.
+//! Grid changes and CSV imports use isolated connections.
+mod backup;
 mod catalog;
 #[cfg(test)]
 mod live_tests;
 mod results;
+mod tables;
 mod transport;
 
 use super::*;
@@ -11,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio_postgres::{Client, SimpleQueryMessage, error::SqlState, types::ToSql};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-struct PostgresDriver(ConnectionProfile);
+struct PostgresDriver(ConnectionProfile, String);
 
 struct Live {
     client: Client,
@@ -20,6 +23,7 @@ struct Live {
     deadline: Duration,
     tls: MakeRustlsConnect,
     database: String,
+    protected: bool,
 }
 
 pub(super) fn connect(
@@ -39,7 +43,7 @@ pub(super) fn connect(
         databases: vec![live.database.clone()],
         selected_database: Some(live.database.clone()),
     };
-    let session = DatabaseSession::new(PostgresDriver(profile), live);
+    let session = DatabaseSession::new(PostgresDriver(profile, password.into()), live);
     session.initialize()?;
     Ok((session, info))
 }
@@ -98,6 +102,24 @@ impl Live {
 }
 
 impl Connection for Live {
+    fn stream(
+        &mut self,
+        sql: &str,
+        path: &Path,
+        out: &mut File,
+        safe: bool,
+        cancel: &AtomicBool,
+    ) -> Result<u64, DatabaseError> {
+        self.stream_query(sql, path, out, safe, cancel)
+    }
+    fn export(
+        &mut self,
+        request: &ExportRequest,
+        cancel: &AtomicBool,
+        update: &mut dyn FnMut(Progress),
+    ) -> Result<Outcome, DatabaseError> {
+        self.export_selection(request, cancel, update)
+    }
     fn interrupt(&self) -> Interrupt {
         let token = self.client.cancel_token();
         let tls = self.tls.clone();
@@ -153,12 +175,36 @@ impl Connection for Live {
         })
     }
 
+    fn tables(&mut self) -> Result<&mut dyn Tables, DatabaseError> {
+        Ok(self)
+    }
+
     fn catalog(&mut self) -> Result<&mut dyn CatalogReader, DatabaseError> {
         Ok(self)
     }
 }
 
 impl Driver for PostgresDriver {
+    fn database_file(
+        &self,
+        _: &mut dyn Connection,
+        db: &str,
+        path: &Path,
+        restore: bool,
+        options: &BackupOptions,
+    ) -> Result<(), DatabaseError> {
+        self.run_tool(db, path, restore, options)
+    }
+    fn open_writer(&self) -> Result<Option<Box<dyn Writer>>, DatabaseError> {
+        let mut live = transport::open(&self.0, &self.1)?;
+        if live.transaction_state()?.active != Some(false) {
+            return Err(DatabaseError::Transaction(
+                "Initialization left a transaction open.",
+            ));
+        }
+        Ok(Some(Box::new(live)))
+    }
+
     fn production(&self) -> bool {
         self.0.production
     }
@@ -181,7 +227,7 @@ impl Driver for PostgresDriver {
             hash.update((field.len() as u64).to_le_bytes());
             hash.update(field.as_bytes());
         }
-        format!("{:x}", hash.finalize())
+        crate::digest_hex(&hash.finalize())
     }
 
     fn query_timeout(&self) -> Duration {
@@ -203,6 +249,23 @@ impl Driver for PostgresDriver {
     }
 
     fn read_only_query(&self, sql: &str) -> bool {
+        Self::is_read(sql)
+    }
+
+    fn streamable_query(&self, sql: &str) -> Result<bool, DatabaseError> {
+        Ok(self.read_only_query(sql)
+            && crate::sql::postgres_tokens(sql)?.first().is_some_and(|w| {
+                w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH")
+            }))
+    }
+
+    fn preserves_schema(&self, sql: &str) -> bool {
+        self.read_only_query(sql)
+    }
+}
+
+impl PostgresDriver {
+    fn is_read(sql: &str) -> bool {
         // The server also starts read-only profiles with default_transaction_read_only.
         let Ok(mut words) = crate::sql::postgres_tokens(sql) else {
             return false;
@@ -271,14 +334,6 @@ impl Driver for PostgresDriver {
                     && !matches(word, EXPRESSIONS)
             })
     }
-
-    fn streamable_query(&self, _: &str) -> Result<bool, DatabaseError> {
-        Ok(false)
-    }
-
-    fn preserves_schema(&self, sql: &str) -> bool {
-        self.read_only_query(sql)
-    }
 }
 
 #[cfg(test)]
@@ -293,6 +348,7 @@ mod tests {
                 "production":true, "readOnly":true, "queryTimeoutSeconds":12
             }))
             .unwrap(),
+            String::new(),
         )
     }
 
@@ -316,7 +372,7 @@ mod tests {
         ] {
             assert!(driver.read_only_query(query), "{query}");
         }
-        assert!(!driver.streamable_query("SELECT 1").unwrap());
+        assert!(driver.streamable_query("SELECT 1").unwrap());
         for sql in [
             "SELECT nextval('seq')",
             "SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false)",

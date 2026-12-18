@@ -1,45 +1,14 @@
 use super::{catalog::require_main, *};
+use crate::table::changes;
+use crate::transfer::stream::{Field, Output};
 use crate::{
     database::{MAX_RESULT_ROWS, SqlValue},
+    sql::quote_standard_identifier as quote,
     table::metadata::{
         ColumnInfo, ForeignKey, ForeignKeyRules, IndexColumnDetails, IndexInfo, TableDetails,
     },
 };
-use rusqlite::{params_from_iter, types::Value};
-
-fn quote(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-// A filter must stay inside its enclosing parentheses.
-fn validate_filter(filter: &str) -> Result<(), DatabaseError> {
-    if filter.len() > 2_000 {
-        return Err(DatabaseError::Validation(
-            "Filter expression is too long".into(),
-        ));
-    }
-    let mut rest = filter;
-    let mut depth = 0;
-    let invalid = || {
-        DatabaseError::Validation(
-            "Enter one SQLite filter expression without comments or parameters.".into(),
-        )
-    };
-    for token in crate::sql::sqlite_tokens(filter).map_err(|_| invalid())? {
-        // The tokenizer omits comments. Only whitespace may separate tokens here.
-        rest = rest.trim_start().strip_prefix(token).ok_or_else(invalid)?;
-        match token {
-            "(" => depth += 1,
-            ")" if depth > 0 => depth -= 1,
-            ")" | ";" | "?" | ":" | "@" | "$" | "\0" => return Err(invalid()),
-            _ => {}
-        }
-    }
-    if depth != 0 || !rest.trim().is_empty() {
-        return Err(invalid());
-    }
-    Ok(())
-}
+use rusqlite::{Transaction, TransactionBehavior, params_from_iter, types::Value};
 
 fn parameter(value: &SqlValue) -> Result<Value, DatabaseError> {
     let invalid = || DatabaseError::Validation("Invalid SQLite filter value".into());
@@ -64,48 +33,7 @@ impl Tables for Live {
                 "Page size must be between 1 and {MAX_RESULT_ROWS}"
             )));
         }
-        let metadata = self.structure(page.database, page.table)?.metadata;
-        let order = metadata
-            .order_columns(page.sort_column, page.sort_descending)
-            .map_err(DatabaseError::Validation)?;
-        let mut conditions = Vec::new();
-        let mut args = Vec::new();
-        if let Some(filter) = page
-            .filter_expression
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            validate_filter(filter)?;
-            conditions.push(format!("({filter})"));
-        }
-        for filter in page.equality_filters {
-            if !metadata
-                .columns
-                .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(&filter.column))
-            {
-                return Err(DatabaseError::Validation(
-                    "Related column no longer exists".into(),
-                ));
-            }
-            conditions.push(format!("{} IS ?", quote(&filter.column)));
-            args.push(parameter(&filter.value)?);
-        }
-        let mut sql = format!("SELECT * FROM main.{}", quote(page.table));
-        if !conditions.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&conditions.join(" AND "));
-        }
-        sql.push_str(" ORDER BY ");
-        for (i, column) in order.iter().enumerate() {
-            if i > 0 {
-                sql.push_str(", ");
-            }
-            sql.push_str(&quote(column.name));
-            if column.descending {
-                sql.push_str(" DESC");
-            }
-        }
+        let (metadata, mut sql, mut args) = self.selection(&page)?;
         sql.push_str(" LIMIT ? OFFSET ?");
         args.push(Value::Integer((page.page_size + 1) as i64));
         args.push(Value::Integer(page.offset.try_into().map_err(|_| {
@@ -128,8 +56,12 @@ impl Tables for Live {
         })
     }
 
-    fn structure(&mut self, db: &str, table: &str) -> Result<TableStructure, DatabaseError> {
-        require_main(db.into())?;
+    fn structure(
+        &mut self,
+        ns: Namespace<'_>,
+        table: &str,
+    ) -> Result<TableStructure, DatabaseError> {
+        require_main(ns)?;
         let mut metadata = TableMetadata::default();
         let mut details = TableDetails {
             engine: Some("SQLite".into()),
@@ -151,34 +83,145 @@ impl Tables for Live {
         })
     }
 
-    fn ddl(&mut self, db: &str, table: &str) -> Result<String, DatabaseError> {
-        require_main(db.into())?;
+    fn ddl(&mut self, ns: Namespace<'_>, table: &str) -> Result<String, DatabaseError> {
+        require_main(ns)?;
         Ok(self.conn.query_row(
             "SELECT sql FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')",
             [table], |row| row.get(0),
         )?)
     }
 
-    fn full_cell(&mut self, _: &CellRequest) -> Result<FullCell, DatabaseError> {
-        Err(DatabaseError::Unsupported("loading full SQLite cells"))
+    fn full_cell(&mut self, r: &CellRequest) -> Result<FullCell, DatabaseError> {
+        let (target, meta) = self.writable_table(&r.database, r.schema.as_deref(), &r.table)?;
+        changes::check_keys(&meta, &r.primary_key_columns, &r.source.keys)?;
+        let column = meta
+            .columns
+            .iter()
+            .find(|c| c.name == r.column)
+            .ok_or("Column no longer exists")?;
+        let condition = changes::predicate(meta.primary_key(), 0);
+        let mut statement = self
+            .conn
+            .prepare(&format!("SELECT * FROM {target} WHERE {condition}"))?;
+        let mut rows = statement.query(bind(&r.source.keys)?)?;
+        let row = rows.next()?.ok_or_else(changes::conflict)?;
+        if results::version(row)? != r.source.version {
+            return Err(changes::conflict());
+        }
+        let text = row
+            .get_ref(r.column.as_str())?
+            .as_str_or_null()
+            .map_err(|_| "Use CSV export for binary values.")?;
+        changes::full(text, column)
     }
 
     fn preview_changes(
         &mut self,
-        _: &TableChangeRequest,
+        r: &TableChangeRequest,
     ) -> Result<Vec<ChangePreview>, DatabaseError> {
-        Err(DatabaseError::Unsupported("SQLite grid edits"))
+        let (target, meta) = self.writable_table(&r.database, r.schema.as_deref(), &r.table)?;
+        Ok(changes::plan(&meta, &target, r, true)?
+            .into_iter()
+            .map(changes::Statement::preview)
+            .collect())
+    }
+}
+
+fn bind(values: &[SqlValue]) -> Result<impl rusqlite::Params, DatabaseError> {
+    Ok(params_from_iter(
+        values
+            .iter()
+            .map(parameter)
+            .collect::<Result<Vec<_>, _>>()?,
+    ))
+}
+
+impl Writer for Live {
+    fn write_interrupt(&self) -> Interrupt {
+        self.interrupt()
+    }
+
+    fn apply_changes(&mut self, r: &TableChangeRequest) -> Result<usize, DatabaseError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let (target, meta) = self.writable_table(&r.database, r.schema.as_deref(), &r.table)?;
+        let statements = changes::plan(&meta, &target, r, true)?;
+        for stmt in &statements {
+            if let Some((keys, expected)) = &stmt.source {
+                let condition = changes::predicate(meta.primary_key(), 0);
+                let mut check = tx.prepare(&format!("SELECT * FROM {target} WHERE {condition}"))?;
+                let mut rows = check.query(bind(keys)?)?;
+                let row = rows.next()?.ok_or_else(changes::conflict)?;
+                if results::version(row)? != *expected || rows.next()?.is_some() {
+                    return Err(changes::conflict());
+                }
+            }
+            if tx.execute(&stmt.sql, bind(&stmt.values)?)? != 1 {
+                return Err(changes::conflict());
+            }
+        }
+        tx.commit()?;
+        Ok(statements.len())
+    }
+
+    fn import(
+        &mut self,
+        request: &ImportRequest,
+        cancel: &AtomicBool,
+        update: &mut dyn FnMut(Progress),
+    ) -> Result<Outcome, DatabaseError> {
+        let (target, meta) =
+            self.writable_table(&request.database, request.schema.as_deref(), &request.table)?;
+        let mapping = crate::transfer::MappedInsert::new(request, &target, &meta, true)?;
+        crate::transfer::import_batches(request, cancel, update, &mapping, |records| {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let (target, meta) =
+                self.writable_table(&request.database, request.schema.as_deref(), &request.table)?;
+            let insert = crate::transfer::MappedInsert::new(request, &target, &meta, true)?;
+            let mut stmt = tx.prepare(&insert.sql)?;
+            for row in records {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(DatabaseError::Cancelled);
+                }
+                if stmt.execute(bind(&insert.values(&row?)?)?)? != 1 {
+                    return Err(changes::conflict());
+                }
+            }
+            drop(stmt);
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DatabaseError::Cancelled);
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 }
 
 impl Live {
+    fn writable_table(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<(String, TableMetadata), DatabaseError> {
+        require_main(Namespace {
+            database: Some(database),
+            schema,
+        })?;
+        let valid: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM main.pragma_table_list WHERE schema='main' AND name=? AND type='table' AND name NOT GLOB 'sqlite_*')", [table], |r| r.get(0))?;
+        if !valid {
+            return Err("Choose an ordinary SQLite table.".into());
+        }
+        let mut metadata = TableMetadata::default();
+        self.columns(table, &mut metadata)?;
+        Ok((format!("main.{}", quote(table)), metadata))
+    }
+
     fn columns(&self, table: &str, metadata: &mut TableMetadata) -> Result<(), DatabaseError> {
         // Only a rowid alias implies NOT NULL on ordinary SQLite tables. Other
         // primary keys have a separate backing index and can allow nulls.
         let mut statement = self.conn.prepare(
-            r#"SELECT name, type, "notnull" OR (pk = 1 AND type = 'INTEGER' COLLATE NOCASE
-                       AND NOT EXISTS (SELECT 1 FROM main.pragma_index_list(?1, 'main') WHERE origin = 'pk')),
-                      dflt_value, pk, hidden
+            r#"SELECT name, type, "notnull", dflt_value, pk, hidden, pk = 1 AND type = 'INTEGER' COLLATE NOCASE
+                       AND NOT EXISTS (SELECT 1 FROM main.pragma_index_list(?1, 'main') WHERE origin = 'pk')
                FROM main.pragma_table_xinfo(?1, 'main') WHERE hidden != 1 ORDER BY cid"#,
         )?;
         let mut rows = statement.query([table])?;
@@ -192,11 +235,12 @@ impl Live {
             metadata.columns.push(ColumnInfo {
                 name,
                 column_type: row.get(1)?,
-                nullable: !row.get::<_, bool>(2)?,
+                nullable: !row.get::<_, bool>(2)? && !row.get::<_, bool>(6)?,
                 default_value: row.get(3)?,
                 extra: match row.get::<_, i64>(5)? {
                     2 => "VIRTUAL GENERATED".into(),
                     3 => "STORED GENERATED".into(),
+                    _ if row.get::<_, bool>(6)? => "ROWID".into(),
                     _ => String::new(),
                 },
             });
@@ -229,7 +273,10 @@ impl Live {
         )?;
         let mut rows = statement.query([table])?;
         while let Some(row) = rows.next()? {
-            let name: String = row.get(0)?;
+            let mut name: String = row.get(0)?;
+            if name == "PRIMARY" {
+                name = quote(&name);
+            }
             let column: Option<String> = row.get(2)?;
             let descending: bool = row.get(3)?;
             let detail = details.index_details.entry(name.clone()).or_default();
@@ -283,6 +330,7 @@ impl Live {
                 metadata.foreign_keys.push(ForeignKey {
                     name,
                     columns: Vec::new(),
+                    referenced_schema: None,
                     referenced_database: "main".into(),
                     referenced_table: row.get(2)?,
                     referenced_columns: Vec::new(),
@@ -299,6 +347,177 @@ impl Live {
     }
 }
 
+impl Live {
+    fn selection(
+        &mut self,
+        page: &TablePageQuery<'_>,
+    ) -> Result<(TableMetadata, String, Vec<Value>), DatabaseError> {
+        let metadata = self.structure(page.namespace(), page.table)?.metadata;
+        let order = metadata
+            .order_columns(page.sort_column, page.sort_descending)
+            .map_err(DatabaseError::Validation)?;
+        let mut conditions = Vec::new();
+        let mut args = Vec::new();
+        if let Some(filter) = page
+            .filter_expression
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            crate::sql::validate_filter(filter, false)?;
+            conditions.push(format!("({filter})"));
+        }
+        for filter in page.equality_filters {
+            if !metadata
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&filter.column))
+            {
+                return Err(DatabaseError::Validation(
+                    "Related column no longer exists".into(),
+                ));
+            }
+            conditions.push(format!("{} IS ?", quote(&filter.column)));
+            args.push(parameter(&filter.value)?);
+        }
+        let mut sql = format!("SELECT * FROM main.{}", quote(page.table));
+        if !conditions.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conditions.join(" AND "));
+        }
+        sql.push_str(" ORDER BY ");
+        for (i, column) in order.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&quote(column.name));
+            if column.descending {
+                sql.push_str(" DESC");
+            }
+        }
+        Ok((metadata, sql, args))
+    }
+}
+
+impl Live {
+    pub(super) fn export_selection(
+        &mut self,
+        r: &ExportRequest,
+        cancel: &AtomicBool,
+        update: &mut dyn FnMut(Progress),
+    ) -> Result<Outcome, DatabaseError> {
+        let path = Path::new(&r.path);
+        self.check_destination(path)?;
+        let (meta, sql, args) = self.selection(&r.selection())?;
+        let target = DatabaseEngine::Sqlite.qualified_name("main", &r.table);
+        let inserts = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sql"));
+        let columns = meta
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !inserts || !crate::table::row_ops::generated(c))
+            .map(|(i, c)| (i, c.name.clone()))
+            .collect::<Vec<_>>();
+        crate::transfer::export_file(r, cancel, update, |file, checkpoint| {
+            let writer = Output::new(
+                path,
+                file,
+                r.spreadsheet_safe,
+                DatabaseEngine::Sqlite,
+                &target,
+                columns.iter().map(|(_, name)| name.clone()).collect(),
+            )?;
+            with_timeout(&mut self.conn, self.timeout, |conn| {
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(args))?;
+                stream_rows(&mut rows, &columns, writer, checkpoint)
+            })
+        })
+    }
+
+    pub(super) fn stream_query(
+        &mut self,
+        sql: &str,
+        path: &Path,
+        out: &mut File,
+        safe: bool,
+        cancel: &AtomicBool,
+    ) -> Result<u64, DatabaseError> {
+        self.check_destination(path)?;
+        let mut stmt = self.conn.prepare(sql)?;
+        if !stmt.readonly() {
+            return Err("Choose a read-only SELECT.".into());
+        }
+        let columns = stmt
+            .column_names()
+            .map(str::to_owned)
+            .enumerate()
+            .collect::<Vec<_>>();
+        let writer = Output::new(
+            path,
+            out,
+            safe,
+            DatabaseEngine::Sqlite,
+            "\"query_result\"",
+            columns.iter().map(|(_, name)| name.clone()).collect(),
+        )?;
+        let mut rows = stmt.query([])?;
+        stream_rows(&mut rows, &columns, writer, &mut |_| {
+            if cancel.load(Ordering::Relaxed) {
+                Err("Cancelled".into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+fn stream_rows(
+    rows: &mut rusqlite::Rows<'_>,
+    columns: &[(usize, String)],
+    mut writer: Output<'_>,
+    checkpoint: &mut dyn FnMut(u64) -> Result<(), String>,
+) -> Result<u64, DatabaseError> {
+    use rusqlite::types::ValueRef;
+    let mut n = 0;
+    while let Some(row) = rows.next()? {
+        checkpoint(n)?;
+        let mut fields = Vec::new();
+        for (i, _) in columns {
+            fields.push(match row.get_ref(*i)? {
+                ValueRef::Null => Field::Null,
+                ValueRef::Text(b) => Field::Text(
+                    std::str::from_utf8(b)
+                        .map_err(|_| "Invalid UTF-8 in SQLite text.")?
+                        .into(),
+                ),
+                ValueRef::Integer(n) => Field::Number(n.to_string()),
+                ValueRef::Real(n) => Field::Number(if n.is_infinite() {
+                    if n.is_sign_positive() {
+                        "9e999".into()
+                    } else {
+                        "-9e999".into()
+                    }
+                } else {
+                    format!("{n:?}")
+                }),
+                ValueRef::Blob(b) => {
+                    use std::fmt::Write;
+                    let mut hex = String::from("0x");
+                    for byte in b {
+                        write!(&mut hex, "{byte:02X}").unwrap();
+                    }
+                    Field::Binary(hex)
+                }
+            });
+        }
+        writer.write(fields)?;
+        n += 1;
+    }
+    writer.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +526,7 @@ mod tests {
     fn page(table: &str) -> TablePageQuery<'_> {
         TablePageQuery {
             database: "main",
+            schema: None,
             table,
             filter_expression: None,
             sort_column: None,
@@ -348,8 +568,8 @@ mod tests {
         let second = db.read_page(request, false)?.results;
         assert_eq!(second.rows, [["2", "a;--", "0x0102"]]);
         assert!(!second.truncated);
-        assert!(db.ddl("main", "v")?.starts_with("CREATE VIEW"));
-        assert!(db.ddl("main", "a\"b")?.starts_with("CREATE TABLE"));
+        assert!(db.ddl("main".into(), "v")?.starts_with("CREATE VIEW"));
+        assert!(db.ddl("main".into(), "a\"b")?.starts_with("CREATE TABLE"));
         Ok(())
     }
 
@@ -381,9 +601,9 @@ mod tests {
              CREATE TABLE child(x, y, z AS (x+y) STORED, FOREIGN KEY(x,y) REFERENCES parent ON DELETE CASCADE);
              CREATE INDEX child_idx ON child(y DESC, lower(x));",
         )?;
-        let parent = db.structure("main", "parent")?;
+        let parent = db.structure("main".into(), "parent")?;
         assert_eq!(parent.metadata.primary_key(), ["b", "a"]);
-        let child = db.structure("main", "child")?;
+        let child = db.structure("main".into(), "child")?;
         assert!(child.metadata.columns[2].extra.contains("STORED"));
         assert_eq!(child.metadata.indexes[0].columns, ["y", "(expression)"]);
         let fk = &child.metadata.foreign_keys[0];
@@ -474,8 +694,8 @@ mod tests {
         let mut request = page("t");
         request.page_size = 501;
         assert!(db.read_page(request, false).is_err());
-        assert!(db.ddl("other", "t").is_err());
-        assert!(db.ddl("main", "t").is_ok());
+        assert!(db.ddl("other".into(), "t").is_err());
+        assert!(db.ddl("main".into(), "t").is_ok());
         Ok(())
     }
 }

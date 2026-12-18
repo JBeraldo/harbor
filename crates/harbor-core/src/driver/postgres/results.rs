@@ -2,7 +2,8 @@ use crate::database::{
     LimitedExport, MAX_CELL_CHARS, MAX_QUERY_EXPORT_BYTES, MAX_QUERY_RESULTS, MAX_RESULT_ROWS,
     PREVIEW_ROW_OVERHEAD, QueryBatch, QueryResults, truncate_chars,
 };
-use futures_util::StreamExt;
+use crate::{database::SqlValue, table::metadata::TableMetadata};
+use futures_util::{StreamExt, TryStreamExt};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 pub(super) async fn execute(client: &Client, sql: &str, mut preview_bytes: usize) -> QueryBatch {
@@ -88,6 +89,86 @@ pub(super) async fn execute(client: &Client, sql: &str, mut preview_bytes: usize
         }
     }
     batch
+}
+
+pub(super) async fn collect_page(
+    rows: tokio_postgres::RowStream,
+    metadata: &TableMetadata,
+    limit: usize,
+) -> Result<QueryResults, tokio_postgres::Error> {
+    let mut rows = std::pin::pin!(rows);
+    let mut result = QueryResults {
+        primary_key_columns: metadata.primary_key().to_vec(),
+        columns: metadata.columns.iter().map(|c| c.name.clone()).collect(),
+        binary_columns: metadata
+            .columns
+            .iter()
+            .map(|c| c.column_type == "bytea")
+            .collect(),
+        json_columns: metadata
+            .columns
+            .iter()
+            .map(|c| matches!(c.column_type.as_str(), "json" | "jsonb"))
+            .collect(),
+        ..Default::default()
+    };
+    let references = result
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| {
+            metadata
+                .foreign_keys
+                .iter()
+                .any(|fk| fk.columns.contains(name))
+        })
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    let primary = metadata
+        .primary_key()
+        .iter()
+        .filter_map(|key| result.columns.iter().position(|c| c == key))
+        .collect::<Vec<_>>();
+    let mut budget = usize::MAX;
+    while let Some(row) = rows.try_next().await? {
+        if result.rows.len() == limit {
+            result.truncated = true;
+            continue;
+        }
+        let fields = (0..result.columns.len())
+            .map(|i| row.try_get(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        retain_preview(&mut result, &fields, &mut budget);
+        if !primary.is_empty() {
+            let truncated = result.truncated_cells.last().unwrap();
+            let keys = primary
+                .iter()
+                .map(|&i| {
+                    if truncated[i] {
+                        return None;
+                    }
+                    Some(SqlValue::Text(fields[i]?.into()))
+                })
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
+            result.row_keys.push(keys);
+            result.row_versions.push(row.try_get(result.columns.len())?);
+        }
+        if !references.is_empty() {
+            let truncated = &result.truncated_cells[result.rows.len() - 1];
+            result.foreign_key_values.push(
+                references
+                    .iter()
+                    .filter_map(|&i| {
+                        let value = fields[i]?;
+                        (!truncated[i])
+                            .then(|| (result.columns[i].clone(), SqlValue::Text(value.into())))
+                    })
+                    .collect(),
+            );
+        }
+    }
+    Ok(result)
 }
 
 fn retain_preview(result: &mut QueryResults, fields: &[Option<&str>], budget: &mut usize) {

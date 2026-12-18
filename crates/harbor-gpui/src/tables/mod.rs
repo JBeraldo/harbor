@@ -1,4 +1,5 @@
 use crate::components::action_icon;
+use gpui_kit::TestSupportExt;
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -86,8 +87,13 @@ impl TableView {
                 .placeholder("WHERE expression")
                 .default_value(spec.filter.clone())
         });
-        let filter_completions =
-            cx.new(|cx| ListState::new(FilterCompletions::new(filter.clone()), window, cx));
+        let filter_completions = cx.new(|cx| {
+            ListState::new(
+                FilterCompletions::new(filter.clone(), connection.info.engine),
+                window,
+                cx,
+            )
+        });
         cx.subscribe_in(&filter, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { .. } => this.refresh(window, cx),
             InputEvent::Change => cx.notify(),
@@ -236,6 +242,7 @@ impl TableView {
                 let page = session.read_page(
                     TablePageQuery {
                         database: &next.database,
+                        schema: next.schema.as_deref(),
                         table: &next.table,
                         filter_expression: Some(next.filter.trim()).filter(|s| !s.is_empty()),
                         sort_column: next.sort_column.as_deref(),
@@ -273,8 +280,9 @@ impl TableView {
                     grid.update(cx, |grid, cx| grid.set_data(data, window, cx));
                     grid.clone()
                 } else {
-                    let grid =
-                        cx.new(|cx| Grid::new(data, this.connection.can_edit_rows(), window, cx));
+                    let grid = cx.new(|cx| {
+                        Grid::new(data, this.connection.can_edit_rows(&this.spec), window, cx)
+                    });
                     cx.observe(&grid, |_, _, cx| cx.notify()).detach();
                     cx.subscribe_in(&grid, window, |this, _, event, window, cx| {
                         this.grid_event(event, window, cx)
@@ -364,6 +372,7 @@ impl TableView {
         if let Some(equality_filters) = filters {
             cx.emit(Event::OpenTable(TableSpec {
                 database: fk.referenced_database.clone(),
+                schema: fk.referenced_schema.clone(),
                 table: fk.referenced_table.clone(),
                 equality_filters,
                 ..Default::default()
@@ -383,7 +392,7 @@ impl TableView {
             "Loading table definition…",
             window,
             cx,
-            move || session.table_ddl(&spec.database, &spec.table),
+            move || session.table_ddl(spec.namespace(), &spec.table),
             |this, ddl, window, cx| {
                 this.ddl = Some(cx.new(|cx| {
                     EditorState::new(window, cx)
@@ -395,7 +404,7 @@ impl TableView {
         );
     }
 
-    fn show_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.blocked() {
             return;
         }
@@ -416,6 +425,7 @@ impl TableView {
         let start = if count == 0 { 0 } else { self.offset + 1 };
         row()
             .id("page-tools")
+            .test_support()
             .overflow_x_scroll()
             .child(
                 action_icon("prev", "Previous page", IconName::ChevronLeft)
@@ -485,20 +495,25 @@ impl TableView {
             .pb_2()
             .gap_1()
             .child(
-                div().id("where-input").flex_1().min_w(px(112.)).child(
-                    Input::new(&self.filter)
-                        .list(&self.filter_completions)
-                        .small()
-                        .prefix(Icon::new(IconName::ListFilter).small().text_color(
-                            if self.spec.filter.is_empty() {
-                                cx.theme().muted_foreground
-                            } else {
-                                cx.theme().link
-                            },
-                        ))
-                        .aria_label("WHERE filter expression")
-                        .disabled(blocked),
-                ),
+                div()
+                    .id("where-input")
+                    .test_support()
+                    .flex_1()
+                    .min_w(px(112.))
+                    .child(
+                        Input::new(&self.filter)
+                            .list(&self.filter_completions)
+                            .small()
+                            .prefix(Icon::new(IconName::ListFilter).small().text_color(
+                                if self.spec.filter.is_empty() {
+                                    cx.theme().muted_foreground
+                                } else {
+                                    cx.theme().link
+                                },
+                            ))
+                            .aria_label("WHERE filter expression")
+                            .disabled(blocked),
+                    ),
             )
             .when(!value.is_empty() || !self.spec.filter.is_empty(), |bar| {
                 bar.child(
@@ -529,7 +544,8 @@ impl TableView {
         let ddl = self.spec.ddl;
         let structure = self.schema.is_some();
         let data = !ddl && !structure;
-        let show_more = self.metadata.is_some() && self.connection.info.engine.is_mysql_family();
+        let show_more = self.metadata.is_some();
+        let transfers = !self.spec.view;
         let mode = |id, label: &'static str, icon, active| {
             action_icon(id, label, icon)
                 .selected(active)
@@ -543,7 +559,11 @@ impl TableView {
         let owner = cx.weak_entity();
         let more = action_icon(
             "table-more",
-            "Import, export and SQL actions",
+            if transfers {
+                "Import, export and SQL actions"
+            } else {
+                "Generate SQL"
+            },
             IconName::Ellipsis,
         )
         .disabled(self.locked())
@@ -564,27 +584,33 @@ impl TableView {
                     )
                     .separator();
             }
-            for (label, icon, import, ext) in [
-                ("Import CSV…", IconName::Upload, true, "csv"),
-                ("Export CSV…", IconName::Download, false, "csv"),
-                ("Export JSON…", IconName::Download, false, "json"),
-                ("Export SQL inserts…", IconName::Download, false, "sql"),
-            ] {
-                let table = owner.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(label)
-                        .icon(icon)
-                        .disabled(
-                            blocked || (import && view.read(cx).connection.session.read_only()),
-                        )
-                        .on_click(move |_, w, cx| {
-                            let _ = table
-                                .update(cx, |this, cx| this.choose_transfer(import, ext, w, cx));
-                        }),
-                );
+            if transfers {
+                for (label, icon, import, ext) in [
+                    ("Import CSV…", IconName::Upload, true, "csv"),
+                    ("Export CSV…", IconName::Download, false, "csv"),
+                    ("Export JSON…", IconName::Download, false, "json"),
+                    ("Export SQL inserts…", IconName::Download, false, "sql"),
+                ] {
+                    let table = owner.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .icon(icon)
+                            .disabled(
+                                blocked || (import && view.read(cx).connection.session.read_only()),
+                            )
+                            .on_click(move |_, w, cx| {
+                                let _ = table.update(cx, |this, cx| {
+                                    this.choose_transfer(import, ext, w, cx)
+                                });
+                            }),
+                    );
+                }
+                menu = menu.separator();
             }
-            menu = menu.separator();
             for (label, insert) in [("Generate SELECT", false), ("Generate INSERT", true)] {
+                if insert && view.read(cx).spec.view {
+                    continue;
+                }
                 let table = owner.clone();
                 menu = menu.item(PopupMenuItem::new(label).icon(IconName::FileCode).on_click(
                     move |_, _, cx| {
@@ -609,7 +635,7 @@ impl TableView {
                             .text_color(cx.theme().link),
                     )
                     .child(
-                        hint(cx, self.spec.database.clone())
+                        hint(cx, self.spec.qualifier().to_owned())
                             .max_w(relative(0.35))
                             .truncate(),
                     )
@@ -630,7 +656,7 @@ impl TableView {
                     .when_some(self.busy, |bar, text| bar.child(hint(cx, text).flex_none())),
             )
             .when(data, |bar| {
-                bar.when(self.connection.can_edit_rows(), |b| {
+                bar.when(self.connection.can_edit_rows(&self.spec), |b| {
                     b.child(self.row_actions(cx))
                 })
                 .child(
@@ -711,7 +737,7 @@ impl TableView {
                             this.load(spec, 0, true, w, cx);
                         }))))
             })
-            .when(self.connection.can_edit_rows() && self.data.as_ref().is_some_and(|d| d.primary_key_columns.is_empty()), |v| {
+            .when(self.connection.can_edit_rows(&self.spec) && self.data.as_ref().is_some_and(|d| d.primary_key_columns.is_empty()), |v| {
                 v.child(hint(cx, "No primary key. Existing rows are read-only. New rows can still be inserted."))
             })
             .when(self.dirty(), |v| v.child(self.pending_inserts(cx)))
@@ -772,7 +798,14 @@ impl Render for TableView {
         } else if ddl {
             page = page.child(
                 row()
-                    .child(hint(cx, "Table definition · SHOW CREATE TABLE"))
+                    .child(hint(
+                        cx,
+                        if self.spec.view {
+                            "View definition"
+                        } else {
+                            "Table definition"
+                        },
+                    ))
                     .child(
                         btn("refresh-ddl", "Refresh table definition")
                             .disabled(blocked)

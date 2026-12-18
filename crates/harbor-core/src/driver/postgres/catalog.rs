@@ -17,7 +17,7 @@ const COLUMNS: &str = "
     ORDER BY c.relname, a.attnum";
 
 impl Live {
-    fn schema_for(&mut self, ns: Namespace<'_>) -> Result<String, DatabaseError> {
+    pub(super) fn schema_for(&mut self, ns: Namespace<'_>) -> Result<String, DatabaseError> {
         if ns.database.is_some_and(|db| db != self.database) {
             return Err(DatabaseError::Validation(
                 "Connect to the requested PostgreSQL database first.".into(),
@@ -64,6 +64,62 @@ impl CatalogReader for Live {
                 .or_default()
                 .push((row.try_get(1)?, row.try_get(2)?));
         }
+        for row in self.query(
+            "
+            SELECT c.relname, i.relname, NULL::text
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_index x ON x.indrelid = c.oid
+            JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+            WHERE n.nspname = $1
+            UNION ALL
+            SELECT c.relname, f.conname, CASE f.contype
+                WHEN 'p' THEN 'PRIMARY KEY' WHEN 'u' THEN 'UNIQUE' WHEN 'c' THEN 'CHECK'
+                WHEN 'f' THEN 'FOREIGN KEY' WHEN 'x' THEN 'EXCLUDE' ELSE f.contype::text END
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_constraint f ON f.conrelid = c.oid
+            WHERE n.nspname = $1 ORDER BY 1, 2",
+            &[&schema],
+        )? {
+            let table = row.try_get(0)?;
+            let name = row.try_get(1)?;
+            if let Some(kind) = row.try_get(2)? {
+                catalog
+                    .constraints
+                    .entry(table)
+                    .or_default()
+                    .push((name, kind));
+            } else {
+                catalog.indexes.entry(table).or_default().push(name);
+            }
+        }
+        for row in self.query(
+            "SELECT c.relname, t.tgname
+             FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname=$1 AND NOT t.tgisinternal ORDER BY c.relname,t.tgname",
+            &[&schema],
+        )? {
+            catalog
+                .triggers
+                .entry(row.try_get(0)?)
+                .or_default()
+                .push(row.try_get(1)?);
+        }
+        for row in self.query(
+            "SELECT DISTINCT p.proname, p.prokind='p'
+             FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+             WHERE n.nspname=$1 AND p.prokind IN ('f','p','w') ORDER BY 1",
+            &[&schema],
+        )? {
+            let group = if row.try_get(1)? {
+                &mut catalog.procedures
+            } else {
+                &mut catalog.functions
+            };
+            group.push(row.try_get(0)?);
+        }
         catalog.schema = Some(schema);
         Ok(catalog)
     }
@@ -78,9 +134,10 @@ impl CatalogReader for Live {
 
     fn schema_metadata(
         &mut self,
-        _ns: Namespace<'_>,
+        ns: Namespace<'_>,
     ) -> Result<BTreeMap<String, TableMetadata>, DatabaseError> {
-        Err(DatabaseError::Unsupported("PostgreSQL schema metadata"))
+        let schema = self.schema_for(ns)?;
+        self.schema_tables(&schema)
     }
 
     fn completions(&mut self, ns: Namespace<'_>) -> Result<CompletionSchema, DatabaseError> {

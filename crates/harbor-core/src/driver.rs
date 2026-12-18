@@ -88,20 +88,20 @@ pub(crate) trait Driver: Send + Sync {
     fn open_catalog(&self) -> Option<Box<dyn CatalogReader>> {
         None
     }
-    fn open_import(&self) -> Result<Box<dyn ImportConnection>, DatabaseError> {
-        Err(DatabaseError::Unsupported("isolated CSV imports"))
-    }
-    fn apply_changes(&self, _request: &TableChangeRequest) -> Result<usize, DatabaseError> {
-        Err(DatabaseError::Unsupported("isolated table writes"))
+    // Network drivers isolate writes from console transactions. SQLite can
+    // own a private in-memory database, so it writes under the session lock.
+    fn open_writer(&self) -> Result<Option<Box<dyn Writer>>, DatabaseError> {
+        Ok(None)
     }
     fn database_file(
         &self,
-        _db: &str,
-        _path: &Path,
-        _restore: bool,
-        _options: &BackupOptions,
+        live: &mut dyn Connection,
+        db: &str,
+        path: &Path,
+        restore: bool,
+        options: &BackupOptions,
     ) -> Result<(), DatabaseError> {
-        Err(DatabaseError::Unsupported("database backup and restore"))
+        live.database_file(db, path, restore, options)
     }
 }
 
@@ -113,6 +113,18 @@ pub(crate) trait Connection: Send {
     fn execute(&mut self, sql: &str, preview_bytes: usize) -> QueryBatch;
     fn current_database(&mut self) -> Result<Option<String>, DatabaseError>;
     fn transaction_state(&mut self) -> Result<TransactionState, DatabaseError>;
+    fn writer(&mut self) -> Result<&mut dyn Writer, DatabaseError> {
+        Err(DatabaseError::Unsupported("table writes"))
+    }
+    fn database_file(
+        &mut self,
+        _db: &str,
+        _path: &Path,
+        _restore: bool,
+        _options: &BackupOptions,
+    ) -> Result<(), DatabaseError> {
+        Err(DatabaseError::Unsupported("database backup and restore"))
+    }
     fn invalidate_metadata(&mut self) {}
     fn catalog(&mut self) -> Result<&mut dyn CatalogReader, DatabaseError> {
         Err(DatabaseError::Unsupported("catalog reads"))
@@ -145,8 +157,9 @@ pub(crate) trait Connection: Send {
     }
 }
 
-pub(crate) trait ImportConnection: Send {
-    fn interrupt(&self) -> Interrupt;
+pub(crate) trait Writer: Send {
+    fn apply_changes(&mut self, request: &TableChangeRequest) -> Result<usize, DatabaseError>;
+    fn write_interrupt(&self) -> Interrupt;
     fn import(
         &mut self,
         request: &ImportRequest,
@@ -177,8 +190,12 @@ pub(crate) trait Tables {
         page: TablePageQuery<'_>,
         refresh: bool,
     ) -> Result<TablePage, DatabaseError>;
-    fn structure(&mut self, db: &str, table: &str) -> Result<TableStructure, DatabaseError>;
-    fn ddl(&mut self, db: &str, table: &str) -> Result<String, DatabaseError>;
+    fn structure(
+        &mut self,
+        ns: Namespace<'_>,
+        table: &str,
+    ) -> Result<TableStructure, DatabaseError>;
+    fn ddl(&mut self, ns: Namespace<'_>, table: &str) -> Result<String, DatabaseError>;
     fn full_cell(&mut self, request: &CellRequest) -> Result<FullCell, DatabaseError>;
     fn preview_changes(
         &mut self,

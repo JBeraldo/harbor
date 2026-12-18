@@ -67,9 +67,7 @@ impl Workspace {
         let Some(conn) = self.connection.clone() else {
             return;
         };
-        if !conn.info.engine.is_mysql_family() {
-            return;
-        }
+        let sqlite = conn.info.engine == harbor_core::connection::DatabaseEngine::Sqlite;
         let (db, restore, options) = match operation {
             Operation::Backup(db, options) => (db, false, options),
             Operation::Restore => {
@@ -82,37 +80,42 @@ impl Workspace {
         if restore && conn.session.policy().restore == Decision::Block {
             return;
         }
-        self.database_busy(true, "Choosing SQL file…".into(), window, cx);
+        self.database_busy(true, "Choosing backup file…".into(), window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let dialog = rfd::AsyncFileDialog::new().add_filter("SQL", &["sql"]);
+            let dialog = rfd::AsyncFileDialog::new();
+            let dialog = if sqlite {
+                dialog.add_filter("SQLite database", &["sqlite", "sqlite3", "db"])
+            } else {
+                dialog.add_filter("SQL", &["sql"])
+            };
             let chosen = if restore {
                 dialog.pick_file().await
             } else {
-                dialog.set_file_name("backup.sql").save_file().await
+                let name = if sqlite { "backup.sqlite" } else { "backup.sql" };
+                dialog.set_file_name(name).save_file().await
             };
             let mut status = "Cancelled".to_string();
             if let Some(file) = chosen {
                 let path = file.path().to_path_buf();
-                let target = format!(
-                    "{} · {}:{} / {}",
-                    conn.info.profile_name, conn.info.host, conn.info.port, db
-                );
+                let target = if sqlite {
+                    format!("{} · {}", conn.info.profile_name, conn.info.host)
+                } else {
+                    format!("{} · {}:{} / {}", conn.info.profile_name, conn.info.host, conn.info.port, db)
+                };
                 let confirmed = if restore {
-                    let mut detail = format!(
-                        "{}\n{target}\n{}",
-                        path.display(),
-                        concat!(
-                            "This runs SQL on a separate connection. It can overwrite data, ",
-                            "affect other databases and leave partial changes on failure."
-                        )
-                    );
+                    let (title, warning) = if sqlite {
+                        ("Restore a trusted SQLite backup?", "This replaces all tables and data in the open SQLite database.")
+                    } else {
+                        ("Restore a trusted SQL dump?", "This runs SQL on a separate connection. A dump can overwrite data, affect other databases, execute local commands and leave partial changes on failure.")
+                    };
+                    let mut detail = format!("{}\n{target}\n{warning}", path.display());
                     if conn.session.policy().restore == Decision::Confirm {
                         detail.push_str("\nTransaction state is unknown. An open transaction may conflict with the restore.");
                     }
                     let answer = this.update_in(cx, |_, w, cx| {
                         crate::components::confirm(
                             w,
-                            "Restore a trusted SQL dump?",
+                            title,
                             Some(&detail),
                             "Restore",
                             cx,
@@ -149,7 +152,9 @@ impl Workspace {
                         Ok(()) => format!("Backup complete · {target}"),
                         Err(error) => {
                             let error = error.to_string();
-                            let title = if restore {
+                            let title = if restore && sqlite {
+                                "Restore failed"
+                            } else if restore {
                                 "Restore failed. Partial changes may remain."
                             } else {
                                 "Backup failed"

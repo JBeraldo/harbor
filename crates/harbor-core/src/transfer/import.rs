@@ -39,7 +39,7 @@ fn fingerprint(file: &mut File) -> Result<String, String> {
         hash.update(&buffer[..read]);
     }
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(crate::digest_hex(&hash.finalize()))
 }
 
 pub(super) fn copy_snapshot(
@@ -62,7 +62,7 @@ pub(super) fn copy_snapshot(
             return Ok(None);
         }
         if read == 0 {
-            return Ok(Some(format!("{:x}", hash.finalize())));
+            return Ok(Some(crate::digest_hex(&hash.finalize())));
         }
         snapshot
             .write_all(&buffer[..read])
@@ -116,6 +116,8 @@ pub fn preview_csv(path: &Path) -> Result<CsvPreview, String> {
 #[serde(rename_all = "camelCase")]
 pub struct ImportRequest {
     pub database: String,
+    #[serde(default)]
+    pub schema: Option<String>,
     pub table: String,
     pub path: String,
     pub fingerprint: String,
@@ -163,7 +165,7 @@ fn mapping_columns<'a>(
         if !seen.contains(&column.name)
             && !column.nullable
             && column.default_value.is_none()
-            && !column.extra.to_ascii_lowercase().contains("auto_increment")
+            && !crate::table::row_ops::automatic(column)
             && !generated(column)
         {
             return Err(format!("Map required column {}", column.name));
@@ -181,11 +183,7 @@ fn record_values(
         .iter()
         .map(|(index, column)| {
             let text = record.get(*index).ok_or("CSV column missing")?;
-            let value = if text == null_marker {
-                None
-            } else {
-                Some(text.strip_prefix("\\\\").map_or(text, |_| &text[1..]))
-            };
+            let value = csv_field(text, null_marker);
             input_value(column, value)
         })
         .collect()
@@ -226,12 +224,6 @@ pub fn import_csv(
     if cancel.load(Ordering::Relaxed) {
         return Ok(Outcome::stopped(0, cancel, "Cancelled".into()));
     }
-    if !(1..=1000).contains(&request.batch_size) {
-        return Err("Batch size must be between 1 and 1000".into());
-    }
-    if request.null_marker.is_empty() {
-        return Err("NULL marker cannot be empty; empty CSV fields are empty strings".into());
-    }
     ensure_transactional_table(conn, &request.database, &request.table)?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(Outcome::stopped(0, cancel, "Cancelled".into()));
@@ -239,27 +231,10 @@ pub fn import_csv(
     let metadata = load_metadata(conn, &request.database, &request.table)?;
     let columns =
         mapping_columns(&metadata, &request.mappings).map_err(DatabaseError::Validation)?;
-    // Freeze the chosen file before validation and writes; a changed source must be previewed again.
-    let mut source = File::open(&request.path).map_err(|e| e.to_string())?;
-    let mut snapshot = tempfile::tempfile().map_err(|e| e.to_string())?;
-    progress(Progress {
-        phase: "Preparing".into(),
-        rows: 0,
-        total: None,
-    });
-    let Some(digest) = copy_snapshot(&mut source, &mut snapshot, cancel)? else {
+    let Some(mut snapshot) = snapshot(request, cancel, &mut progress)? else {
         return Ok(Outcome::stopped(0, cancel, "Cancelled".into()));
     };
-    if digest != request.fingerprint {
-        return Err("The CSV file changed. Preview it again before importing".into());
-    }
-    snapshot
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| e.to_string())?;
     let mut reader = csv::Reader::from_reader(&mut snapshot);
-    if reader.headers().map_err(|e| e.to_string())?.len() != request.mappings.len() {
-        return Err("CSV mapping does not match the header".into());
-    }
     let mut total = 0;
     progress(Progress {
         phase: "Validating".into(),
@@ -395,4 +370,164 @@ pub fn import_csv(
         cancelled: false,
         error: None,
     })
+}
+
+fn snapshot(
+    request: &ImportRequest,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Option<File>, DatabaseError> {
+    if !(1..=1000).contains(&request.batch_size) {
+        return Err("Batch size must be between 1 and 1000".into());
+    }
+    if request.null_marker.is_empty() {
+        return Err("NULL marker cannot be empty; empty CSV fields are empty strings".into());
+    }
+    // Freeze the chosen file before validation and writes; a changed source must be previewed again.
+    let mut source = File::open(&request.path).map_err(|e| e.to_string())?;
+    let mut snapshot = tempfile::tempfile().map_err(|e| e.to_string())?;
+    progress(Progress {
+        phase: "Preparing".into(),
+        rows: 0,
+        total: None,
+    });
+    let Some(digest) = copy_snapshot(&mut source, &mut snapshot, cancel)? else {
+        return Ok(None);
+    };
+    if digest != request.fingerprint {
+        return Err("The CSV file changed. Preview it again before importing".into());
+    }
+    snapshot
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| e.to_string())?;
+    let mut reader = csv::Reader::from_reader(&mut snapshot);
+    if reader.headers().map_err(|e| e.to_string())?.len() != request.mappings.len() {
+        return Err("CSV mapping does not match the header".into());
+    }
+
+    drop(reader);
+    snapshot.rewind()?;
+    Ok(Some(snapshot))
+}
+
+pub(crate) struct MappedInsert<'a> {
+    pub sql: String,
+    columns: Vec<(usize, &'a crate::table::metadata::ColumnInfo)>,
+    marker: &'a str,
+    sqlite: bool,
+}
+
+impl<'a> MappedInsert<'a> {
+    pub fn new(
+        request: &'a ImportRequest,
+        target: &str,
+        metadata: &'a TableMetadata,
+        sqlite: bool,
+    ) -> Result<Self, DatabaseError> {
+        let columns =
+            mapping_columns(metadata, &request.mappings).map_err(DatabaseError::Validation)?;
+        let names = columns
+            .iter()
+            .map(|(_, c)| crate::sql::quote_standard_identifier(&c.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = (1..=columns.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(Self {
+            sql: format!("INSERT INTO {target} ({names}) VALUES ({placeholders})"),
+            columns,
+            marker: &request.null_marker,
+            sqlite,
+        })
+    }
+    pub fn values(
+        &self,
+        record: &csv::StringRecord,
+    ) -> Result<Vec<crate::database::SqlValue>, DatabaseError> {
+        self.columns
+            .iter()
+            .map(|(i, c)| {
+                let text = record.get(*i).ok_or("CSV column missing")?;
+                crate::table::changes::input(c, csv_field(text, self.marker), self.sqlite)
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn import_batches(
+    request: &ImportRequest,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+    mapping: &MappedInsert<'_>,
+    mut write: impl FnMut(
+        &mut dyn Iterator<Item = Result<csv::StringRecord, DatabaseError>>,
+    ) -> Result<(), DatabaseError>,
+) -> Result<Outcome, DatabaseError> {
+    let Some(mut file) = snapshot(request, cancel, progress)? else {
+        return Ok(Outcome::stopped(0, cancel, "Cancelled".into()));
+    };
+    let mut total = 0;
+    for record in csv::Reader::from_reader(&mut file).records() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Outcome::stopped(0, cancel, "Cancelled".into()));
+        }
+        let record = record.map_err(|e| e.to_string())?;
+        mapping
+            .values(&record)
+            .map_err(|e| format!("CSV row {}: {e}. No rows imported", total + 2))?;
+        total += 1;
+        if total % 100 == 0 {
+            progress(Progress {
+                phase: "Validating".into(),
+                rows: total,
+                total: None,
+            });
+        }
+    }
+    file.rewind()?;
+    let mut reader = csv::Reader::from_reader(file);
+    let mut rows = reader
+        .records()
+        .map(|r| r.map_err(|e| DatabaseError::Operation(e.to_string())));
+    let mut committed = 0;
+    progress(Progress {
+        phase: "Importing".into(),
+        rows: 0,
+        total: Some(total),
+    });
+    while committed < total {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Outcome::stopped(committed, cancel, "Cancelled".into()));
+        }
+        // Keep only the current CSV record in memory, even for large blobs.
+        let count = (total - committed).min(request.batch_size as u64);
+        if let Err(e) = write(&mut rows.by_ref().take(count as usize)) {
+            return Ok(Outcome::stopped(
+                committed,
+                cancel,
+                format!("Batch starting at CSV row {}: {e}", committed + 2),
+            ));
+        }
+        committed += count;
+        progress(Progress {
+            phase: "Importing".into(),
+            rows: committed,
+            total: Some(total),
+        });
+    }
+    Ok(Outcome {
+        rows: committed,
+        cancelled: false,
+        error: None,
+    })
+}
+
+fn csv_field<'a>(text: &'a str, null_marker: &str) -> Option<&'a str> {
+    if text == null_marker {
+        None
+    } else {
+        Some(text.strip_prefix("\\\\").map_or(text, |_| &text[1..]))
+    }
 }

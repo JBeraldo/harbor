@@ -43,7 +43,7 @@ impl Tab {
             Self::Sql { doc, .. } => doc.name.clone(),
             Self::Table { view, .. } => {
                 let t = view.read(cx).spec();
-                format!("{} · {}", t.table, t.database)
+                format!("{} · {}", t.table, t.qualifier())
             }
         }
     }
@@ -181,27 +181,30 @@ impl Workspace {
         let Some(conn) = self.connection.clone() else {
             return;
         };
-        if conn.info.engine == harbor_core::connection::DatabaseEngine::Postgres {
-            return;
-        }
         if spec.equality_filters.is_empty() {
             for tab in &self.tabs {
                 if let Tab::Table { id, view } = tab {
                     let current = view.read(cx).spec();
                     if current.table == spec.table
                         && current.database == spec.database
+                        && current.schema == spec.schema
+                        && current.view == spec.view
                         && current.equality_filters.is_empty()
                     {
-                        if spec.ddl {
-                            view.update(cx, |v, cx| v.show_ddl(window, cx));
-                        }
+                        view.update(cx, |v, cx| {
+                            if spec.ddl {
+                                v.show_ddl(window, cx);
+                            } else {
+                                v.show_data(window, cx);
+                            }
+                        });
                         self.select(id.clone(), false, cx);
                         return;
                     }
                 }
             }
         }
-        let draft = if self.recover_rows && conn.can_edit_rows() {
+        let draft = if self.recover_rows && conn.can_edit_rows(&spec) {
             self.waiting_drafts
                 .iter()
                 .find(|(_, draft)| draft.matches(&conn, &spec))

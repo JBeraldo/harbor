@@ -69,12 +69,11 @@ pub(super) struct Session {
 
 impl Session {
     pub fn matches_connection(&self, connection: &crate::Connection) -> bool {
-        // Older snapshots predate SQLite. A profile ID alone cannot distinguish
-        // files that expose the same main.table names.
+        // Snapshots without a target predate SQLite and PostgreSQL table tabs.
         self.profile_id == connection.profile_id
             && match &self.table_target {
                 Some(target) => *target == connection.session.recovery_target(),
-                None => connection.info.engine != harbor_core::connection::DatabaseEngine::Sqlite,
+                None => connection.info.engine.is_mysql_family(),
             }
     }
 

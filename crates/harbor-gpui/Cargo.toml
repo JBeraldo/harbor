@@ -2,19 +2,20 @@
 name = "harbor-gpui"
 version = "0.3.0"
 edition = "2024"
+rust-version = "1.100"
 license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
 regex = "1"
 harbor-core = { path = "../harbor-core" }
-gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "tree-sitter-sql"] }
-dirs = "6"
+gpui-kit = { version = "1", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "tree-sitter-sql"] }
+dirs = "7"
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 uuid = { version = "1", features = ["v4"] }
-rfd = "0.17"
+rfd = "0.18"
 sqlformat = "0.5"
 lsp-types = "0.97"
 tempfile = "3"
@@ -22,7 +23,7 @@ tempfile = "3"
 [dev-dependencies]
 tokio-postgres = "0.7.19"
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
-gpui-kit = { version = "0.13", default-features = false, features = ["test-support"] }
+gpui-kit = { version = "1", default-features = false, features = ["test-support"] }
 criterion = { version = "0.8", default-features = false }
 
 [[bench]]

@@ -117,7 +117,7 @@ pub fn source(database: &str, schema: &Schema, selection: &Selection, details: b
     for (i, name) in selection.iter().enumerate() {
         let child = &schema[name];
         for key in &child.foreign_keys {
-            if key.referenced_database != database {
+            if key.referenced_qualifier() != database {
                 continue;
             }
             if let Some(parent) = ids.get(&key.referenced_table) {
@@ -159,6 +159,7 @@ mod tests {
             foreign_keys: vec![ForeignKey {
                 name: "x".into(),
                 columns: vec!["a".into()],
+                referenced_schema: None,
                 referenced_database: "main".into(),
                 referenced_table: "parent".into(),
                 referenced_columns: vec!["id".into()],

@@ -11,6 +11,7 @@ impl TableView {
         let data = self.data.as_ref()?;
         self.dirty().then(|| TableChangeRequest {
             database: self.spec.database.clone(),
+            schema: self.spec.schema.clone(),
             table: self.spec.table.clone(),
             primary_key_columns: data.primary_key_columns.clone(),
             changes: self.changes.rows.values().cloned().collect(),
@@ -45,7 +46,7 @@ impl TableView {
             || self.busy()
             || self.session_busy
             || self.csv.is_some()
-            || !self.connection.can_edit_rows()
+            || !self.connection.can_edit_rows(&self.spec)
         {
             return;
         }

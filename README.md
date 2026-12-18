@@ -6,11 +6,18 @@
 Harbor is a native desktop client for **MySQL, MariaDB, PostgreSQL and SQLite**,
 written in Rust with GPUI. Explore a schema and run SQL in one workspace.
 
-On MySQL and MariaDB, click **✓** in the table toolbar to apply pending
+Double-click a table or view in **Database Explorer** to open its data grid.
+Filter, sort and page through rows, inspect structure and definitions, or
+follow foreign keys. Right-click a table or view and choose **Open SELECT in
+SQL console** to work with the query instead. Views open read-only.
+
+On a writable connection, click **✓** in the table toolbar to apply pending
 changes or **×** to discard them. The trash icon marks rows for deletion until you
 apply. Press **Enter** to stage an inline edit or new row, or **Esc** to
 cancel just the active edit. To inspect the SQL first, choose **⋯ → Review
-changes** after staging. SQL you run in the console executes immediately.
+changes** after staging. Existing rows need a primary key to edit, duplicate
+or delete them. If another writer has changed a row, refresh the grid and
+reapply the edit. SQL you run in the console executes immediately.
 
 ## Connect to PostgreSQL
 
@@ -20,14 +27,19 @@ uses the username. Verified TLS is on by default. For a private certificate
 authority, enter its PEM file under **CA certificate path**. For a local Unix
 socket, enter its directory under **Advanced connection options**.
 
-The explorer shows tables, views and columns in the current schema. Double-click
-a table or view to open a schema-qualified `SELECT` in a console. Review the SQL
-and choose **Run**. To browse a different schema, run `SET search_path TO my_schema`
-and choose **Refresh database objects**. Reconnect to change databases.
+The explorer shows the current schema. To browse a different schema, run
+`SET search_path TO my_schema` and choose **Refresh database objects**.
+Open grids stay on their original schema. Reconnect to change databases.
 
-Use the console for queries, writes and transactions. Results use PostgreSQL
-text formatting and support cached CSV export. Editable table tabs, table
-transfers, streaming exports and backup tools are unavailable for PostgreSQL.
+**Structure** shows columns, indexes, foreign keys and checks. Table
+definitions preview columns and constraints. Grid edits and CSV imports
+use separate connections. Commit newly created tables before editing them.
+
+For backups and restores, install matching PostgreSQL client tools
+(`pg_dump` and `psql`) on PATH. Selecting all tables backs up the entire
+database across schemas. A partial selection targets the displayed schema.
+The plain SQL dump excludes ownership and grants. Restore only trusted dumps
+because `psql` can execute local commands.
 
 ## Open a SQLite database
 
@@ -40,9 +52,10 @@ bundled with Harbor and needs no server or password.
 The explorer shows tables and views in `main`. You can filter, sort and
 page through rows, follow foreign keys and inspect definitions. Use
 **Explain** to see the query plan for a read query.
-Use the SQL console to change data or schema. You can export cached console
-results to CSV. Grid edits, table transfers, streaming exports and the
-backup and restore commands are unavailable for SQLite.
+Finish any open console transaction before applying grid edits, importing
+CSV or backing up the database. **Back up database…** saves a complete
+SQLite file, including for an in-memory connection. **Restore SQLite
+backup…** checks the source and replaces the contents of the open database.
 
 **Read-only** opens an existing file with SQLite write access disabled.
 Startup skips missing files. Deleting a profile leaves its database intact.
@@ -131,12 +144,12 @@ SQL exports generate INSERT statements for the original table or, for
 console queries, a table named `query_result`. They do not create the table.
 
 Right-click a database in the explorer and choose **Back up database…**.
-Choose tables and views, structure and data, and optional dump settings before
-selecting the output file. Routines and events apply to the whole database even
-when individual tables are selected. This leaves the active SQL database unchanged. To restore, open a SQL console,
-select the target database and choose **Restore SQL dump…** from the
-transaction indicator.
-Install matching vendor tools, either `mysqldump` and `mysql` or
+To restore, open a SQL console on the target database and choose the
+restore action from the transaction indicator.
+
+For MySQL and MariaDB, choose tables and views, structure and data, and
+optional dump settings. Routines and events apply to the whole database
+even when individual tables are selected. Install matching vendor tools, either `mysqldump` and `mysql` or
 `mariadb-dump` and `mariadb`. Harbor searches PATH and common Homebrew
 locations on macOS. Homebrew users can install the MySQL client with
 `brew install mysql-client` or the MariaDB client with `brew install mariadb`.
@@ -146,11 +159,12 @@ Avoid concurrent DDL and writes to nontransactional tables during backup.
 Restore only trusted SQL into a verified target. A dump can select other
 databases or leave partial changes if it fails. Refresh the explorer and
 tables afterward. To exercise the vendor round trip in integration tests,
-set `HARBOR_TEST_DUMP=1` with both tool pairs installed.
+set `HARBOR_TEST_DUMP=1` with both tool pairs installed. Use
+`HARBOR_TEST_PG_TOOLS=1` for the PostgreSQL round trip.
 
 ## Run from source
 
-Install [Rust and Cargo](https://rustup.rs/) using stable Rust 1.95 or later.
+Install [Rust and Cargo](https://rustup.rs/) using stable Rust 1.100 or later.
 On macOS, install the Xcode Command Line Tools.
 
 On Linux, Harbor requires a Wayland session. Install a C compiler, `pkg-config`,
@@ -234,9 +248,9 @@ see the same transaction and session variables. The internal
 [driver interface](crates/harbor-core/src/driver.rs) dispatches to
 [MySQL and MariaDB](crates/harbor-core/src/driver/mysql.rs),
 [PostgreSQL](crates/harbor-core/src/driver/postgres.rs) or
-[SQLite](crates/harbor-core/src/driver/sqlite.rs). MySQL grid writes and
-CSV imports use isolated connections. PostgreSQL and SQLite use one connection
-per session, including catalog reads and completions.
+[SQLite](crates/harbor-core/src/driver/sqlite.rs). Network drivers isolate grid writes
+and CSV imports on separate connections. SQLite uses the session connection
+and starts an immediate transaction only when the console is idle.
 
 [Catalog reads](crates/harbor-core/src/session/catalog.rs) can use one
 additional connection per session. Profiles with startup SQL use the

@@ -124,7 +124,7 @@ impl CatalogReader for Live {
             .into_iter()
             .filter(|(_, view)| !view)
             .map(|(table, _)| {
-                let metadata = self.structure("main", &table)?.metadata;
+                let metadata = self.structure(ns, &table)?.metadata;
                 Ok((table, metadata))
             })
             .collect()

@@ -14,12 +14,20 @@ impl DatabaseSession {
         self.interactive_read(|live| live.tables()?.read_page(page, refresh))
     }
 
-    pub fn table_structure(&self, db: &str, table: &str) -> Result<TableStructure, DatabaseError> {
-        self.interactive_read(|live| live.tables()?.structure(db, table))
+    pub fn table_structure<'a>(
+        &self,
+        ns: impl Into<Namespace<'a>>,
+        table: &str,
+    ) -> Result<TableStructure, DatabaseError> {
+        self.interactive_read(|live| live.tables()?.structure(ns.into(), table))
     }
 
-    pub fn table_ddl(&self, db: &str, table: &str) -> Result<String, DatabaseError> {
-        self.interactive_read(|live| live.tables()?.ddl(db, table))
+    pub fn table_ddl<'a>(
+        &self,
+        ns: impl Into<Namespace<'a>>,
+        table: &str,
+    ) -> Result<String, DatabaseError> {
+        self.interactive_read(|live| live.tables()?.ddl(ns.into(), table))
     }
 
     pub fn full_cell(&self, request: &CellRequest) -> Result<FullCell, DatabaseError> {
@@ -35,6 +43,20 @@ impl DatabaseSession {
 
     pub fn apply_changes(&self, request: &TableChangeRequest) -> Result<usize, DatabaseError> {
         self.require_write()?;
-        self.driver.apply_changes(request)
+        self.with_writer(|writer| writer.apply_changes(request))
+    }
+
+    pub(super) fn with_writer<T>(
+        &self,
+        f: impl FnOnce(&mut dyn driver::Writer) -> Result<T, DatabaseError>,
+    ) -> Result<T, DatabaseError> {
+        if let Some(mut writer) = self.driver.open_writer()? {
+            return f(writer.as_mut());
+        }
+        let mut live = self.lock()?;
+        let result = f(live.writer()?);
+        self.observe_error(result.as_ref().err());
+        self.refresh_state(live.as_mut());
+        result
     }
 }

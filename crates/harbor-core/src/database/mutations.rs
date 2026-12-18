@@ -23,6 +23,8 @@ pub struct CellUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct TableChangeRequest {
     pub database: String,
+    #[serde(default)]
+    pub schema: Option<String>,
     pub table: String,
     pub primary_key_columns: Vec<String>,
     pub changes: Vec<RowChange>,
@@ -52,16 +54,6 @@ pub fn preview_table_changes(
     ensure_transactional_table(connection, &request.database, &request.table)?;
     build_table_changes(connection, request)
         .map(|changes| changes.into_iter().map(|change| change.preview).collect())
-}
-
-pub fn apply_table_changes_isolated(
-    options: mysql::Opts,
-    request: &TableChangeRequest,
-) -> Result<usize, DatabaseError> {
-    // A console may own an open transaction. START TRANSACTION on that session
-    // would implicitly commit it, including when a grid change later fails.
-    let mut connection = Conn::new(options).map_err(DatabaseError::Connection)?;
-    apply_table_changes(&mut connection, request)
 }
 
 pub fn apply_table_changes(

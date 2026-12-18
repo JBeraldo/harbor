@@ -1,3 +1,45 @@
+use crate::error::DatabaseError;
+
+pub fn quote_standard_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+// A filter must stay inside its enclosing parentheses.
+pub(crate) fn validate_filter(filter: &str, postgres: bool) -> Result<(), DatabaseError> {
+    if filter.len() > 2_000 {
+        return Err(DatabaseError::Validation(
+            "Filter expression is too long".into(),
+        ));
+    }
+    let mut rest = filter;
+    let mut depth = 0;
+    let invalid = || {
+        DatabaseError::Validation(
+            "Enter one filter expression without comments or parameters.".into(),
+        )
+    };
+    let tokens = if postgres {
+        postgres_tokens(filter)
+    } else {
+        sqlite_tokens(filter)
+    };
+    for token in tokens.map_err(|_| invalid())? {
+        // The tokenizer omits comments. Only whitespace may separate tokens here.
+        rest = rest.trim_start().strip_prefix(token).ok_or_else(invalid)?;
+        match token {
+            "(" => depth += 1,
+            ")" if depth > 0 => depth -= 1,
+            ")" | ";" | "$" | "\0" => return Err(invalid()),
+            "?" | ":" | "@" if !postgres => return Err(invalid()),
+            _ => {}
+        }
+    }
+    if depth != 0 || !rest.trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 pub fn quote_identifier(identifier: &str) -> String {
     format!("`{}`", identifier.replace('`', "``"))
 }

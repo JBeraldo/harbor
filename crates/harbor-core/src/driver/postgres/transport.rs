@@ -18,7 +18,13 @@ fn tls_connector(profile: &ConnectionProfile) -> Result<MakeRustlsConnect, Datab
                 .map_err(|e| DatabaseError::Validation(e.to_string()))?;
         }
     }
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    // Keep the configured ring provider shared with the MySQL transport.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let builder = ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| DatabaseError::Validation(e.to_string()))?
+        .with_root_certificates(roots);
     let config = if profile.tls_client_cert_path.is_empty() {
         builder.with_no_client_auth()
     } else {
@@ -111,5 +117,6 @@ pub(super) fn open(profile: &ConnectionProfile, password: &str) -> Result<Live, 
         deadline,
         tls,
         database,
+        protected: profile.read_only || profile.production,
     })
 }

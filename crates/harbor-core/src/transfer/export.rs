@@ -14,6 +14,8 @@ use std::{
 #[serde(rename_all = "camelCase")]
 pub struct ExportRequest {
     pub database: String,
+    #[serde(default)]
+    pub schema: Option<String>,
     pub table: String,
     pub path: String,
     pub filter: String,
@@ -42,12 +44,6 @@ pub fn export_table(
     cancel: &AtomicBool,
     mut progress: impl FnMut(Progress),
 ) -> Result<Outcome, crate::error::DatabaseError> {
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(Outcome::stopped(0, cancel, "Cancelled".into()));
-    }
-    let destination = Path::new(&request.path);
-    let parent = destination.parent().ok_or("Choose a destination file")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     let metadata = load_metadata(conn, &request.database, &request.table)?;
     let (sql, params) = table_select(
         &metadata,
@@ -58,45 +54,81 @@ pub fn export_table(
         request.sort_descending,
         &request.equality_filters,
     )?;
+    export_file(request, cancel, &mut progress, |file, checkpoint| {
+        let query = conn.exec_iter(sql, mysql::Params::Positional(params))?;
+        Ok(super::stream::write_rows(
+            query,
+            Path::new(&request.path),
+            &request.table,
+            file,
+            request.spreadsheet_safe,
+            checkpoint,
+        )?)
+    })
+}
+
+impl ExportRequest {
+    pub(crate) fn selection(&self) -> crate::database::TablePageQuery<'_> {
+        crate::database::TablePageQuery {
+            database: &self.database,
+            schema: self.schema.as_deref(),
+            table: &self.table,
+            filter_expression: Some(&self.filter),
+            sort_column: self.sort_column.as_deref(),
+            sort_descending: self.sort_descending,
+            equality_filters: &self.equality_filters,
+            page_size: 0,
+            offset: 0,
+            cursor: None,
+        }
+    }
+}
+
+pub(crate) fn export_file(
+    request: &ExportRequest,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+    write: impl FnOnce(
+        &mut std::fs::File,
+        &mut dyn FnMut(u64) -> Result<(), String>,
+    ) -> Result<u64, crate::error::DatabaseError>,
+) -> Result<Outcome, crate::error::DatabaseError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Outcome::stopped(0, cancel, "Cancelled".into()));
+    }
+    let destination = Path::new(&request.path);
+    let parent = destination.parent().ok_or("Choose a destination file")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     let mut count = 0;
     progress(Progress {
         phase: "Exporting".into(),
         rows: 0,
         total: None,
     });
-    let result: Result<(), String> = (|| {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Outcome::stopped(0, cancel, "Cancelled".into()));
+    }
+    let result = write(temporary.as_file_mut(), &mut |n| {
+        count = n;
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
-        let query = conn
-            .exec_iter(sql, mysql::Params::Positional(params))
-            .map_err(|e| e.to_string())?;
-        count = super::stream::write_rows(
-            query,
-            destination,
-            &request.table,
-            temporary.as_file_mut(),
-            request.spreadsheet_safe,
-            |n| {
-                count = n;
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Cancelled".into());
-                }
-                if n > 0 && n % 100 == 0 {
-                    progress(Progress {
-                        phase: "Exporting".into(),
-                        rows: n,
-                        total: None,
-                    });
-                }
-                Ok(())
-            },
-        )?;
+        if n > 0 && n % 100 == 0 {
+            progress(Progress {
+                phase: "Exporting".into(),
+                rows: n,
+                total: None,
+            });
+        }
         Ok(())
-    })();
-    if let Err(error) = result {
-        return Ok(Outcome::stopped(count, cancel, error));
-    }
+    });
+    count = match result {
+        Ok(rows) => rows,
+        Err(error) if cancel.load(Ordering::Relaxed) => {
+            return Ok(Outcome::stopped(count, cancel, error.to_string()));
+        }
+        Err(error) => return Err(error),
+    };
     if cancel.load(Ordering::Relaxed) {
         return Ok(Outcome::stopped(count, cancel, "Cancelled".into()));
     }

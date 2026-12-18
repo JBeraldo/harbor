@@ -150,12 +150,41 @@ fn text_results_are_bounded_and_spooled() {
 fn read_only_is_enforced_by_client_and_server() {
     let (mut profile, password) = profile();
     profile.read_only = true;
+    let db = profile.database.clone();
     let session = session(profile, password);
     assert_eq!(
         success(&session, "SHOW transaction_read_only").results[0].rows[0],
         ["on"]
     );
     success(&session, "SELECT count(*) FROM pg_catalog.pg_class");
+    let page = |filter| TablePageQuery {
+        database: &db,
+        schema: Some("pg_catalog"),
+        table: "pg_namespace",
+        filter_expression: Some(filter),
+        sort_column: None,
+        sort_descending: false,
+        offset: 0,
+        page_size: 1,
+        equality_filters: &[],
+        cursor: None,
+    };
+    assert_eq!(
+        session
+            .read_page(page("nspname = 'pg_catalog'"), false)
+            .unwrap()
+            .results
+            .rows
+            .len(),
+        1
+    );
+    assert!(matches!(
+        session.read_page(
+            page("set_config('search_path', 'public', false) IS NOT NULL"),
+            false
+        ),
+        Err(DatabaseError::Validation(_))
+    ));
     assert!(
         session
             .begin_query("write".into())
@@ -236,4 +265,219 @@ fn preview_budget_spans_statements_and_keeps_later_errors() {
     assert!(batch.results[1].rows.is_empty());
     assert!(batch.exports[1].is_some());
     assert!(batch.error.is_some());
+}
+
+#[test]
+#[ignore = "requires disposable POSTGRES_TEST_URL"]
+fn grid_pages_and_structure_stay_in_the_explored_schema() -> Result<(), DatabaseError> {
+    use crate::database::{EqualityFilter, SqlValue};
+    let (profile, password) = profile();
+    let db = profile.database.clone();
+    let session = session(profile, password);
+    success(
+        &session,
+        r#"
+        BEGIN;
+        CREATE SCHEMA "grid.test";
+        SET LOCAL search_path TO "grid.test";
+        CREATE TABLE parent (tenant integer, code text, PRIMARY KEY (code, tenant));
+        INSERT INTO parent VALUES (7, 'x'';--');
+        CREATE TABLE "odd""items" (id int PRIMARY KEY, "Name" text, payload jsonb,
+            tenant int CHECK (tenant > 0), code text, data bytea,
+            FOREIGN KEY (code, tenant) REFERENCES parent(code, tenant) ON DELETE CASCADE);
+        INSERT INTO "odd""items" SELECT n, CASE WHEN n=2 THEN NULL ELSE repeat('é', 501) END,
+            '{}'::jsonb, 7, 'x'';--', 'a'::bytea FROM generate_series(1,3) n;
+        CREATE VIEW v AS SELECT id, payload::json FROM "odd""items";
+        SET LOCAL search_path TO public;
+        CREATE TEMP TABLE "odd""items" (wrong int);
+    "#,
+    );
+    let ns = Namespace {
+        database: Some(&db),
+        schema: Some("grid.test"),
+    };
+    let table = "odd\"items";
+    let page = || TablePageQuery {
+        database: &db,
+        schema: ns.schema,
+        table,
+        filter_expression: Some("id >= 2 AND payload::jsonb = '{}'"),
+        sort_column: Some("id"),
+        sort_descending: true,
+        page_size: 1,
+        offset: 0,
+        equality_filters: &[],
+        cursor: None,
+    };
+    let catalog = session.explorer_catalog(ns)?;
+    assert_eq!(catalog.indexes[table].len(), 1);
+    assert!(
+        catalog.constraints[table]
+            .iter()
+            .any(|(_, kind)| kind == "FOREIGN KEY")
+    );
+    let first = session.read_page(page(), false)?;
+    assert_eq!(
+        first.results.columns,
+        ["id", "Name", "payload", "tenant", "code", "data"]
+    );
+    assert_eq!(first.results.rows[0][0], "3");
+    assert!(first.results.truncated && first.results.truncated_cells[0][1]);
+    assert!(first.results.json_columns[2] && first.results.binary_columns[5]);
+    let second = session.read_page(
+        TablePageQuery {
+            offset: 1,
+            ..page()
+        },
+        false,
+    )?;
+    assert_eq!(second.results.rows[0][0], "2");
+    assert!(second.results.null_cells[0][1] && !second.results.truncated);
+    let fk = &first.metadata.foreign_keys[0];
+    assert_eq!(fk.referenced_schema, Some("grid.test".into()));
+    assert_eq!(fk.columns, ["code", "tenant"]);
+    let keys = &first.results.foreign_key_values[0];
+    assert!(matches!(&keys["tenant"], SqlValue::Text(s) if s == "7"));
+    let filters = fk
+        .columns
+        .iter()
+        .zip(&fk.referenced_columns)
+        .map(|(src, dest)| EqualityFilter {
+            column: dest.clone(),
+            value: keys[src].clone(),
+        })
+        .collect::<Vec<_>>();
+    let related = session.read_page(
+        TablePageQuery {
+            table: "parent",
+            filter_expression: None,
+            sort_column: None,
+            equality_filters: &filters,
+            ..page()
+        },
+        false,
+    )?;
+    assert_eq!(related.results.rows, [["7", "x';--"]]);
+    let view = session.read_page(
+        TablePageQuery {
+            table: "v",
+            filter_expression: None,
+            sort_column: None,
+            ..page()
+        },
+        false,
+    )?;
+    assert_eq!(view.results.rows[0][0], "1");
+    let empty = session.read_page(
+        TablePageQuery {
+            table: "v",
+            filter_expression: Some("false"),
+            ..page()
+        },
+        false,
+    )?;
+    assert!(empty.results.rows.is_empty());
+    assert_eq!(empty.results.columns, ["id", "payload"]);
+    let schema = session.schema_metadata(ns)?;
+    assert_eq!(schema["parent"].primary_key(), ["code", "tenant"]);
+    assert!(!schema.contains_key("v"));
+    let details = session.table_structure(ns, table)?.details?;
+    assert_eq!(details.checks.len(), 1);
+    assert_eq!(details.foreign_key_rules[&fk.name].delete_rule, "CASCADE");
+    assert!(session.table_ddl(ns, table)?.contains("PRIMARY KEY (id)"));
+    assert!(session.table_ddl(ns, "v")?.starts_with("CREATE VIEW"));
+    for filter in [
+        "1 = 1; DELETE FROM parent",
+        "true --",
+        "true) UNION SELECT 1 WHERE (true",
+        "id = $1",
+    ] {
+        assert!(
+            session
+                .read_page(
+                    TablePageQuery {
+                        filter_expression: Some(filter),
+                        ..page()
+                    },
+                    false
+                )
+                .is_err()
+        );
+    }
+    assert!(
+        session
+            .read_page(
+                TablePageQuery {
+                    database: "other",
+                    ..page()
+                },
+                false
+            )
+            .is_err()
+    );
+    assert!(
+        session
+            .read_page(
+                TablePageQuery {
+                    sort_column: Some("bad"),
+                    ..page()
+                },
+                false
+            )
+            .is_err()
+    );
+    success(&session, "ROLLBACK");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires disposable POSTGRES_TEST_URL"]
+fn postgres_grid_writes_and_transfers() -> Result<(), DatabaseError> {
+    let (profile, password) = profile();
+    let db = profile.database.clone();
+    let session = session(profile, password);
+    let schema = format!("edits_{}", uuid::Uuid::new_v4().simple());
+    success(
+        &session,
+        &format!(
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.items(id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text CHECK(body <> 'bad')); INSERT INTO {schema}.items(body) VALUES(repeat('a',600));"
+        ),
+    );
+    let result = super::super::tests::exercise_grid(&session, &db, Some(&schema));
+    success(&session, &format!("DROP SCHEMA {schema} CASCADE"));
+    result
+}
+
+#[test]
+#[ignore = "requires disposable POSTGRES_TEST_URL and PostgreSQL client tools"]
+fn postgres_backup_round_trip() -> Result<(), DatabaseError> {
+    if std::env::var_os("HARBOR_TEST_PG_TOOLS").is_none() {
+        return Ok(());
+    }
+    let (profile, password) = profile();
+    let db = profile.database.clone();
+    let session = session(profile, password);
+    let schema = format!("backup_{}", uuid::Uuid::new_v4().simple());
+    success(
+        &session,
+        &format!(
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.items(id integer PRIMARY KEY); INSERT INTO {schema}.items VALUES(1)"
+        ),
+    );
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("backup.sql");
+    let options = BackupOptions {
+        schema: Some(schema.clone()),
+        tables: Some(vec!["items".into()]),
+        ..Default::default()
+    };
+    session.backup_database(&db, &path, &options)?;
+    success(&session, &format!("DROP TABLE {schema}.items"));
+    session.database_file(&db, &path, true)?;
+    assert_eq!(
+        success(&session, &format!("SELECT * FROM {schema}.items")).results[0].rows,
+        [["1"]]
+    );
+    success(&session, &format!("DROP SCHEMA {schema} CASCADE"));
+    Ok(())
 }

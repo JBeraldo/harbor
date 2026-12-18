@@ -28,8 +28,8 @@ pub struct Connection {
 }
 
 impl Connection {
-    fn can_edit_rows(&self) -> bool {
-        self.info.engine.is_mysql_family() && !self.session.read_only()
+    fn can_edit_rows(&self, spec: &TableSpec) -> bool {
+        !spec.view && !self.session.read_only()
     }
 }
 
@@ -37,7 +37,9 @@ impl Connection {
 #[serde(default, rename_all = "camelCase")]
 pub struct TableSpec {
     pub database: String,
+    pub schema: Option<String>,
     pub table: String,
+    pub view: bool,
     pub ddl: bool,
     #[serde(rename = "appliedFilter")]
     pub filter: String,
@@ -48,11 +50,26 @@ pub struct TableSpec {
     pub equality_filters: Vec<EqualityFilter>,
 }
 
+impl TableSpec {
+    fn namespace(&self) -> harbor_core::session::Namespace<'_> {
+        harbor_core::session::Namespace {
+            database: Some(&self.database),
+            schema: self.schema.as_deref(),
+        }
+    }
+
+    fn qualifier(&self) -> &str {
+        self.schema.as_deref().unwrap_or(&self.database)
+    }
+}
+
 impl Default for TableSpec {
     fn default() -> Self {
         Self {
             database: String::new(),
+            schema: None,
             table: String::new(),
+            view: false,
             ddl: false,
             filter: String::new(),
             sort_column: None,
@@ -128,4 +145,37 @@ fn main() {
             open_workspace(true, cx);
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+fn postgres_test_connection() -> Connection {
+    use harbor_core::profiles::{ConnectionProfile, ProfileStore};
+    use tokio_postgres::config::Host;
+    let config = std::env::var("POSTGRES_TEST_URL")
+        .unwrap()
+        .parse::<tokio_postgres::Config>()
+        .unwrap();
+    let Host::Tcp(host) = &config.get_hosts()[0] else {
+        panic!("Use a TCP test URL")
+    };
+    let ca = std::env::var("POSTGRES_TEST_CA").ok();
+    let profile: ConnectionProfile = serde_json::from_value(serde_json::json!({
+        "id": "pg", "name": "PostgreSQL", "backend": "postgres",
+        "host": host, "port": config.get_ports().first().copied().unwrap_or(5432),
+        "username": config.get_user().unwrap(), "database": config.get_dbname().unwrap(),
+        "tlsMode": if ca.is_some() { "required" } else { "disabledLocal" },
+        "tlsCaPath": ca.unwrap_or_default()
+    }))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::new(dir.path().join("profiles.json"));
+    store.save_profile(profile, None, false).unwrap();
+    let password = String::from_utf8(config.get_password().unwrap_or_default().into()).unwrap();
+    let (session, info) = DatabaseSession::connect(&store, "pg", Some(password)).unwrap();
+    Connection {
+        profile_id: "pg".into(),
+        database: info.selected_database.clone(),
+        info: Arc::new(info),
+        session: Arc::new(session),
+    }
 }

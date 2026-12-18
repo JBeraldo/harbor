@@ -1,7 +1,7 @@
 use super::*;
 use crate::table::metadata;
 
-fn database(ns: Namespace<'_>) -> Result<&str, DatabaseError> {
+pub(super) fn database(ns: Namespace<'_>) -> Result<&str, DatabaseError> {
     match (ns.database, ns.schema) {
         (Some(a), Some(b)) if a != b => Err(DatabaseError::Unsupported(
             "separate database and schema names",

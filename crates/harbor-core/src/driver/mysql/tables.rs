@@ -7,9 +7,10 @@ impl Tables for Live {
         page: TablePageQuery<'_>,
         refresh: bool,
     ) -> Result<TablePage, DatabaseError> {
-        let metadata =
-            self.table_metadata
-                .get(&mut self.conn, page.database, page.table, refresh)?;
+        let db = catalog::database(page.namespace())?;
+        let metadata = self
+            .table_metadata
+            .get(&mut self.conn, db, page.table, refresh)?;
         match database::read_table_page(&mut self.conn, metadata, page) {
             Ok((results, cursor)) => Ok(TablePage {
                 metadata: metadata.clone(),
@@ -23,7 +24,12 @@ impl Tables for Live {
         }
     }
 
-    fn structure(&mut self, db: &str, table: &str) -> Result<TableStructure, DatabaseError> {
+    fn structure(
+        &mut self,
+        ns: Namespace<'_>,
+        table: &str,
+    ) -> Result<TableStructure, DatabaseError> {
+        let db = catalog::database(ns)?;
         let metadata = self
             .table_metadata
             .get(&mut self.conn, db, table, true)?
@@ -32,8 +38,8 @@ impl Tables for Live {
         Ok(TableStructure { metadata, details })
     }
 
-    fn ddl(&mut self, db: &str, table: &str) -> Result<String, DatabaseError> {
-        database::get_table_ddl(&mut self.conn, db, table)
+    fn ddl(&mut self, ns: Namespace<'_>, table: &str) -> Result<String, DatabaseError> {
+        database::get_table_ddl(&mut self.conn, catalog::database(ns)?, table)
     }
 
     fn full_cell(&mut self, request: &CellRequest) -> Result<FullCell, DatabaseError> {

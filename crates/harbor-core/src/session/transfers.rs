@@ -27,11 +27,12 @@ impl Transfer {
         mut update: impl FnMut(Progress),
     ) -> Result<Outcome, DatabaseError> {
         self.session.require_write()?;
-        let mut conn = self.session.driver.open_import()?;
-        self.job.attach(conn.interrupt())?;
-        let outcome = conn.import(request, self.job.cancellation(), &mut update);
-        drop(self.job);
-        outcome
+        self.session.with_writer(|conn| {
+            self.job.attach(conn.write_interrupt())?;
+            let outcome = conn.import(request, self.job.cancellation(), &mut update);
+            drop(self.job);
+            outcome
+        })
     }
 
     pub fn export(
