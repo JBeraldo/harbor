@@ -103,6 +103,8 @@ pub struct Explorer {
     catalogs: HashMap<String, Catalog>,
     hidden: HashSet<String>,
     selected: Option<(String, String)>,
+    pinned: HashSet<(String, String, String)>,
+    search_collapsed: HashSet<String>,
 }
 
 impl EventEmitter<Event> for Explorer {}
@@ -141,6 +143,9 @@ impl Explorer {
         });
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                if this.search.read(cx).value().trim().is_empty() {
+                    this.search_collapsed.clear();
+                }
                 this.trim_catalogs(cx);
                 cx.notify()
             }
@@ -159,6 +164,8 @@ impl Explorer {
             catalogs: HashMap::new(),
             hidden: HashSet::new(),
             selected: None,
+            pinned: HashSet::new(),
+            search_collapsed: HashSet::new(),
         }
     }
 
@@ -282,6 +289,12 @@ impl Explorer {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        self.pinned =
+            std::fs::read(visibility_path(&connection.profile_id).with_extension("pins.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+        self.search_collapsed.clear();
         self.connection = ConnectionState::Connected(connection.clone());
         self.set_database(connection.database.clone(), cx);
         cx.emit(Event::Connected(connection));
@@ -404,7 +417,21 @@ impl Explorer {
         .detach();
     }
 
+    fn toggle_search_collapse(&mut self, key: String, cx: &App) -> bool {
+        if self.search.read(cx).value().trim().is_empty() {
+            return false;
+        }
+        if !self.search_collapsed.remove(&key) {
+            self.search_collapsed.insert(key);
+        }
+        true
+    }
+
     fn toggle(&mut self, db: &str, cx: &mut Context<Self>) {
+        if self.toggle_search_collapse(format!("db:{db}"), cx) {
+            cx.notify();
+            return;
+        }
         if let Some(catalog) = self.catalogs.get_mut(db) {
             catalog.expanded = !catalog.expanded;
             catalog.last_used = Some(std::time::Instant::now());
@@ -607,6 +634,8 @@ impl Explorer {
         let select = engine
             .map(|engine| format!("SELECT * FROM {};", engine.qualified_name(qualifier, name)));
         let target_namespace = qualifier.to_owned();
+        let pin = (db.to_owned(), qualifier.to_owned(), name.to_owned());
+        let pinned = self.pinned.contains(&pin);
         let expanded = catalog.expanded_tables.contains(name);
         let toggle = pair.clone();
         let base = row(cx, SharedString::from(format!("table:{pair:?}")), 3.)
@@ -635,6 +664,7 @@ impl Explorer {
             )
             .child(icon(gpui_kit::assets::IconName::Table2).text_color(cx.theme().link))
             .child(div().truncate().child(name.to_owned()))
+            .when(pinned && !view, |r| r.child(div().text_xs().child("★")))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if ev.click_count() >= 2 || matches!(ev, ClickEvent::Keyboard(_)) {
                     this.table(clicked.0.clone(), clicked.1.clone(), false, cx)
@@ -677,6 +707,39 @@ impl Explorer {
                         })
                         .disabled(busy),
                     )
+                });
+                let pin = pin.clone();
+                let menu = menu.when(!view, |menu| {
+                    menu.item(item(
+                        &owner,
+                        if pinned {
+                            "Unpin table"
+                        } else {
+                            "Pin table to top"
+                        },
+                        move |this, _, cx| {
+                            if !this.pinned.remove(&pin) {
+                                this.pinned.insert(pin.clone());
+                            }
+                            if let Some(conn) = this.connection.as_ref() {
+                                let result = (|| -> std::io::Result<()> {
+                                    let file = tempfile::NamedTempFile::new_in(config_dir())?;
+                                    serde_json::to_writer(&file, &this.pinned)?;
+                                    file.persist(
+                                        visibility_path(&conn.profile_id)
+                                            .with_extension("pins.json"),
+                                    )?;
+                                    Ok(())
+                                })();
+                                if let Err(e) = result {
+                                    cx.emit(Event::Message(format!(
+                                        "Could not save pinned tables: {e}"
+                                    )));
+                                }
+                            }
+                            cx.notify();
+                        },
+                    ))
                 });
                 actions::menu(menu, &owner, object, mutation_busy, engine)
                     .item(
@@ -917,7 +980,11 @@ impl Explorer {
     ) -> impl IntoElement {
         use gpui_kit::assets::IconName;
         let catalog = self.catalogs.get(db);
-        let expanded = catalog.is_some_and(|c| c.expanded) || !filter.is_empty();
+        let expanded = if filter.is_empty() {
+            catalog.is_some_and(|c| c.expanded)
+        } else {
+            !self.search_collapsed.contains(&format!("db:{db}"))
+        };
         let owner = cx.weak_entity();
         let busy = self.locked || self.selecting;
         let mutation_busy = busy
@@ -1051,7 +1118,11 @@ impl Explorer {
                     .child(schema.clone()),
             )
         });
-        let opened = !catalog.collapsed_folder || !filter.is_empty();
+        let opened = if filter.is_empty() {
+            !catalog.collapsed_folder
+        } else {
+            !self.search_collapsed.contains(&format!("tables:{db}"))
+        };
         let folder = db.to_owned();
         let group = group.child(
             row(cx, SharedString::from(format!("folder:{db}")), 2.)
@@ -1059,6 +1130,10 @@ impl Explorer {
                 .child(icon(IconName::Folder).text_color(cx.theme().link))
                 .child(format!("Tables  {}", catalog.objects.tables.len()))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.toggle_search_collapse(format!("tables:{folder}"), cx) {
+                        cx.notify();
+                        return;
+                    }
                     if let Some(node) = this.catalogs.get_mut(&folder) {
                         node.collapsed_folder = !node.collapsed_folder;
                         cx.notify();
@@ -1073,13 +1148,18 @@ impl Explorer {
                 .as_ref()
                 .is_some_and(|schema| schema.to_lowercase().contains(filter));
         let limit = 200 + catalog.extra;
-        let tables = catalog
+        let mut tables = catalog
             .objects
             .tables
             .iter()
             .filter(|t| all || t.to_lowercase().contains(filter))
-            .take(limit + 1)
             .collect::<Vec<_>>();
+        let schema = catalog.objects.schema.as_deref().unwrap_or(db);
+        tables.sort_by_key(|name| {
+            !self
+                .pinned
+                .contains(&(db.to_owned(), schema.to_owned(), (*name).to_string()))
+        });
         let more = db.to_owned();
         let group = group
             .when(opened, |group| {
@@ -1109,7 +1189,11 @@ impl Explorer {
                         })),
                 )
             });
-        let views_opened = !catalog.collapsed_views || !filter.is_empty();
+        let views_opened = if filter.is_empty() {
+            !catalog.collapsed_views
+        } else {
+            !self.search_collapsed.contains(&format!("views:{db}"))
+        };
         let folder = db.to_owned();
         let views = catalog
             .objects
@@ -1138,6 +1222,10 @@ impl Explorer {
                     .child(icon(IconName::Folder).text_color(cx.theme().link))
                     .child(format!("Views  {}", catalog.objects.views.len()))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.toggle_search_collapse(format!("views:{folder}"), cx) {
+                            cx.notify();
+                            return;
+                        }
                         if let Some(node) = this.catalogs.get_mut(&folder) {
                             node.collapsed_views = !node.collapsed_views;
                             cx.notify();
@@ -1215,7 +1303,13 @@ impl Explorer {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         use gpui_kit::assets::IconName;
-        let opened = self.catalogs[db].expanded_objects.contains(label) || !filter.is_empty();
+        let opened = if filter.is_empty() {
+            self.catalogs[db].expanded_objects.contains(label)
+        } else {
+            !self
+                .search_collapsed
+                .contains(&format!("group:{db}:{label}"))
+        };
         let database = db.to_owned();
         let all = filter.is_empty() || db.to_lowercase().contains(filter);
         let owner = cx.weak_entity();
@@ -1245,6 +1339,10 @@ impl Explorer {
                 .child(icon(IconName::Folder).text_color(cx.theme().link))
                 .child(format!("{label}  {}", items.len()))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.toggle_search_collapse(format!("group:{database}:{label}"), cx) {
+                        cx.notify();
+                        return;
+                    }
                     if let Some(catalog) = this.catalogs.get_mut(&database) {
                         if !catalog.expanded_objects.remove(label) {
                             catalog.expanded_objects.insert(label);
@@ -1301,7 +1399,11 @@ impl Explorer {
     fn tree(&self, connection: &Connection, cx: &Context<Self>) -> impl IntoElement {
         let owner = cx.weak_entity();
         let filter = self.search.read(cx).value().trim().to_lowercase();
-        let show = !self.collapsed || !filter.is_empty();
+        let show = if filter.is_empty() {
+            !self.collapsed
+        } else {
+            !self.search_collapsed.contains("root")
+        };
         let active = connection.database.clone();
         let busy = self.locked || self.selecting;
         let databases = connection.info.databases.clone();
@@ -1312,6 +1414,10 @@ impl Explorer {
             .child(icon(gpui_kit::assets::IconName::Database))
             .child(div().truncate().child(connection.info.profile_name.clone()))
             .on_click(cx.listener(|this, _, _, cx| {
+                if this.toggle_search_collapse("root".into(), cx) {
+                    cx.notify();
+                    return;
+                }
                 this.collapsed = !this.collapsed;
                 cx.notify()
             }))
