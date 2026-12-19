@@ -7,9 +7,9 @@ These guides cover the native desktop interface in [`crates/harbor-gpui`](../../
 
 ## Version compatibility
 
-Harbor uses `gpui-kit = "0.13"` with the `tree-sitter-sql` and `test-support` features. Check [Cargo.lock](../../Cargo.lock) for resolved versions and the [crate manifest](../../crates/harbor-gpui/Cargo.toml) for feature flags.
+Harbor builds the desktop app with Rust 1.100 or later and [GPUI Kit 1.0](https://docs.rs/gpui-kit/1.0.0/gpui_kit/). The `gpui-pre` feature now selects official GPUI 0.3.0. The [manifest](../../crates/harbor-gpui/Cargo.toml) enables SQL highlighting and adds `test-support` for tests. Check [Cargo.lock](../../Cargo.lock) for exact versions.
 
-GPUI Kit re-exports a versioned snapshot of GPUI (`gpui-pre`). The [standalone GPUI documentation](https://gpui.rs/docs/) may describe different APIs or installation steps. For exact signatures, check the resolved version against the [gpui-kit 0.13.0 API reference](https://docs.rs/gpui-kit/0.13.0/gpui_kit/). Review these guides when updating dependencies.
+The `~1.0` requirement allows patch updates. Kit minor releases can change the GPUI APIs Harbor uses through re-exports. Before changing both Kit requirements, review the [release notes](https://gpui-kit.com/releases/) for API and behavior changes. Run `cargo test --locked --workspace` after updating the lockfile. On macOS and Wayland, check that menus open near window edges, focus returns to the SQL editor after closing a dialog, and Enter and Esc still commit and cancel inline grid edits.
 
 ## Sources and attribution
 

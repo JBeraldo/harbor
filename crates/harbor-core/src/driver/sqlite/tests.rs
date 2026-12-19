@@ -227,11 +227,20 @@ fn sqlite_grid_and_native_backup_round_trip() -> Result<(), DatabaseError> {
     super::super::tests::exercise_grid(&session, "main", None)?;
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("backup.sqlite");
+    run("CREATE TABLE payload(data BLOB); INSERT INTO payload VALUES(zeroblob(8388608))")?;
     session.backup_database("main", &file, &BackupOptions::default())?;
-    run("BEGIN; DROP TABLE items;")?;
+    run("BEGIN; DROP TABLE items; DROP TABLE payload;")?;
+    assert!(
+        session
+            .backup_database("main", &file, &BackupOptions::default())
+            .is_err()
+    );
     assert!(session.database_file("main", &file, true).is_err());
     run("COMMIT")?;
     session.database_file("main", &file, true)?;
+    run("CREATE TEMP TABLE verified(ok INTEGER CHECK(ok = 1));
+         INSERT INTO verified SELECT count(*) FROM payload WHERE data = zeroblob(8388608);
+         DROP TABLE payload;")?;
     assert_eq!(session.explorer_catalog("main")?.tables, ["items"]);
     let bad = dir.path().join("bad.sqlite");
     std::fs::write(&bad, [0xff; 512])?;
