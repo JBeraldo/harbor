@@ -41,14 +41,16 @@ Set `LINUXDEPLOY` to its executable path if it is not on your `PATH`. The
 AppImage is built for the current architecture and requires a Wayland session.
 Build on an older supported Linux distribution for broader compatibility.
 
-The **Build desktop packages** GitHub Actions workflow can also be run manually
-to download macOS ARM64 and Linux x86-64 packages as workflow artifacts.
+The **Build Linux release** GitHub Actions workflow builds the Linux x86-64
+AppImage from a version tag. See [Releasing Harbor](releasing.md) for the pull
+request, tagging and draft release process. The beta distributes Linux artifacts
+only. The macOS script remains available for local development.
 
 On Linux, install the desktop entry and its scalable icon for the current user:
 
 ```sh
-install -Dm644 packaging/icons/harbor.svg ~/.local/share/icons/hicolor/scalable/apps/com.example.harbor.svg
-install -Dm644 packaging/com.example.harbor.desktop ~/.local/share/applications/com.example.harbor.desktop
+install -Dm644 packaging/icons/harbor.svg ~/.local/share/icons/hicolor/scalable/apps/io.jberaldo.harbor.svg
+install -Dm644 packaging/io.jberaldo.harbor.desktop ~/.local/share/applications/io.jberaldo.harbor.desktop
 install -Dm755 target/release/harbor-gpui ~/.local/bin/harbor-gpui
 ```
 

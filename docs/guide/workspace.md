@@ -54,7 +54,7 @@ Use **Save SQL** or the Save shortcut to save the active console to a file;
 **Open SQL file** opens it again. Query history remains available separately.
 
 Queries saved with older versions remain in `saved-queries.json` in Harbor’s
-configuration directory (`~/.config/com.example.harbor` on Linux). They are
+configuration directory (`~/.config/io.jberaldo.harbor` on Linux). They are
 not converted automatically; copy each entry’s `query` text into an SQL file
 if you want to keep using it in Harbor.
 

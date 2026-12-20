@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Harbor
-Comment=MySQL and MariaDB workspace for exploring tables and writing SQL
-Icon=com.example.harbor
+Comment=Database workspace for exploring tables and writing SQL
+Icon=io.jberaldo.harbor
 Exec=harbor-gpui
 Terminal=false
 Categories=Development;Database;

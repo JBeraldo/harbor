@@ -23,13 +23,13 @@ arch=$(uname -m)
 appdir=$(mktemp -d "${TMPDIR:-/tmp}/harbor-appdir.XXXXXX")
 trap 'rm -rf "$appdir"' EXIT HUP INT TERM
 
-cp "$root/packaging/icons/harbor.svg" "$appdir/com.example.harbor.svg"
+cp "$root/packaging/icons/harbor.svg" "$appdir/io.jberaldo.harbor.svg"
 
 cd "$root/target"
 OUTPUT="Harbor-${version}-linux-${arch}.AppImage" \
     "$linuxdeploy" --appdir "$appdir" \
     --executable "$root/target/release/harbor-gpui" \
-    --desktop-file "$root/packaging/com.example.harbor.desktop" \
-    --icon-file "$appdir/com.example.harbor.svg" \
+    --desktop-file "$root/packaging/io.jberaldo.harbor.desktop" \
+    --icon-file "$appdir/io.jberaldo.harbor.svg" \
     --output appimage
 printf 'Created %s/target/Harbor-%s-linux-%s.AppImage\n' "$root" "$version" "$arch"

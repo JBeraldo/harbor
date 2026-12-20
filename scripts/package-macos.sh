@@ -9,6 +9,7 @@ fi
 cd "$(dirname "$0")/.."
 cargo build --release --locked -p harbor-gpui
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/harbor-gpui/Cargo.toml | head -n 1)
+bundle_version=${version%%-*}
 arch=$(uname -m)
 app="target/Harbor.app"
 dmg="target/Harbor-${version}-macos-${arch}.dmg"
@@ -23,11 +24,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>harbor-gpui</string>
-  <key>CFBundleIdentifier</key><string>com.example.harbor</string>
+  <key>CFBundleIdentifier</key><string>io.jberaldo.harbor</string>
   <key>CFBundleName</key><string>Harbor</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${version}</string>
-  <key>CFBundleVersion</key><string>${version}</string>
+  <key>CFBundleShortVersionString</key><string>${bundle_version}</string>
+  <key>CFBundleVersion</key><string>${bundle_version}</string>
   <key>CFBundleIconFile</key><string>harbor</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
