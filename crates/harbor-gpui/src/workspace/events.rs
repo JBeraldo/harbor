@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::{WindowExt, dialog::Cancel};
 
 /// Messages shared by workspace children. Only draft mutations request a
 /// recovery write. Activity changes refresh interaction locks independently.
@@ -16,6 +17,7 @@ pub(crate) enum Event {
     DatabaseUnknown,
     OpenTable(TableSpec),
     NewConsole(String),
+    QuickOpen,
     OpenSql,
     SaveConsole { save_as: bool },
     CloseActiveTab,
@@ -42,7 +44,16 @@ impl Workspace {
     }
 
     pub(super) fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        // OS close requests and native menu shortcuts bypass the focus trap.
+        // Use the dialog's cancellation handler, including unsaved-profile checks.
+        if matches!(event, Event::CloseActiveTab | Event::CloseWindow)
+            && window.has_active_dialog(cx)
+        {
+            window.dispatch_action(Box::new(Cancel), cx);
+            return;
+        }
         match event {
+            Event::Manage | Event::OpenSettings if window.has_active_dialog(cx) => return,
             Event::ActivityChanged => {
                 self.sync_controls(cx);
                 if self.saves.closing() {
@@ -76,6 +87,7 @@ impl Workspace {
             Event::DatabaseUnknown => self.update_database(None, false, window, cx),
             Event::Database(db) => self.update_database(db, true, window, cx),
             Event::NewConsole(sql) => self.new_console(sql, None, window, cx),
+            Event::QuickOpen => self.explorer.update(cx, |e, cx| e.quick_open(window, cx)),
             Event::OpenSql => self.open_file(window, cx),
             Event::SaveConsole { save_as } => self.save_file(save_as, window, cx),
             Event::CloseActiveTab => self.request_close(Some(self.active.clone()), window, cx),

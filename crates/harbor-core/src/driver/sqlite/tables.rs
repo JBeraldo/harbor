@@ -379,6 +379,16 @@ impl Live {
             conditions.push(format!("{} IS ?", quote(&filter.column)));
             args.push(parameter(&filter.value)?);
         }
+        for filter in page.cell_filters {
+            conditions.push(
+                filter
+                    .condition(&metadata, DatabaseEngine::Sqlite, |value| {
+                        args.push(parameter(value).map_err(|e| e.to_string())?);
+                        Ok("?".into())
+                    })
+                    .map_err(DatabaseError::Validation)?,
+            );
+        }
         let mut sql = format!("SELECT * FROM main.{}", quote(page.table));
         if !conditions.is_empty() {
             sql.push_str(" WHERE ");
@@ -534,8 +544,58 @@ mod tests {
             page_size: 2,
             offset: 0,
             equality_filters: &[],
+            cell_filters: &[],
             cursor: None,
         }
+    }
+
+    #[test]
+    fn cell_filters_compose_with_where_and_preserve_sql_values() -> Result<(), DatabaseError> {
+        use crate::database::{CellFilter, FilterOp};
+        let mut db = Live::in_memory()?;
+        db.conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, v, label TEXT GENERATED ALWAYS AS (name) VIRTUAL);
+            INSERT INTO t(name,v) VALUES ('O''Brien%_',42),('O''Brien%_','42'),('',NULL),(NULL,X'FF')")?;
+        let mut request = page("t");
+        request.page_size = 10;
+        let first = db.read_page(request, false)?;
+        let data = first.results;
+        let engine = DatabaseEngine::Sqlite;
+        assert_eq!(
+            data.sql_values(engine, &[0, 1, 2, 3], 2).unwrap(),
+            "42, '42', NULL, X'ff'"
+        );
+        assert_eq!(
+            data.sql_inserts(engine, "t", &first.metadata, &[0, 2], true)
+                .unwrap(),
+            "INSERT INTO \"t\" (\"name\", \"v\") VALUES ('O''Brien%_', 42);\nINSERT INTO \"t\" (\"name\", \"v\") VALUES ('', NULL);"
+        );
+        for (op, value, expected) in [
+            (FilterOp::Contains, "%_", vec!["1", "2"]),
+            (FilterOp::Equal, "", vec!["3"]),
+            (FilterOp::NotEqual, "O'Brien%_", vec!["3"]),
+            (FilterOp::IsNull, "", vec!["4"]),
+            (FilterOp::IsNotNull, "", vec!["1", "2", "3"]),
+        ] {
+            let filters = [CellFilter {
+                column: "name".into(),
+                op,
+                value: SqlValue::Text(value.into()),
+            }];
+            let mut request = page("t");
+            request.page_size = 10;
+            request.filter_expression = Some("id = 1 OR id > 1");
+            request.cell_filters = &filters;
+            let result = db.read_page(request, false)?.results;
+            assert_eq!(
+                result
+                    .rows
+                    .iter()
+                    .map(|r| r[0].as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]

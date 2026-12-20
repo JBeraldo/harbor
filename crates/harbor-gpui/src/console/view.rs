@@ -17,7 +17,7 @@ use gpui_kit::{
     px, relative,
 };
 
-use crate::components::{labeled_action as tool, small_icon};
+use crate::components::{action_menu, choice_menu, labeled_action as tool, small_icon};
 
 impl Console {
     fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -36,7 +36,8 @@ impl Console {
             .unwrap_or_else(|| "Select database".into());
         let select = tool("select-db", db, IconName::ChevronDown)
             .disabled(locked || !mysql)
-            .dropdown_menu(move |mut menu, _, cx| {
+            .dropdown_menu(move |menu, _, cx| {
+                let mut menu = choice_menu(menu).accessibility_label("Select database");
                 let Some(view) = owner.upgrade() else {
                     return menu;
                 };
@@ -118,35 +119,47 @@ impl Console {
                         move |menu, _, _| {
                             let save = owner.clone();
                             let rename = owner.clone();
-                            let mut menu = menu;
+                            let mut menu = action_menu(menu).accessibility_label("Console actions");
                             if connected {
-                                for (label, ext) in [
-                                    ("Run SELECT to CSV…", "csv"),
-                                    ("Run SELECT to JSON…", "json"),
-                                    ("Run SELECT to SQL (query_result)…", "sql"),
+                                for (label, icon, ext) in [
+                                    ("Run SELECT to CSV…", IconName::FileSpreadsheet, "csv"),
+                                    ("Run SELECT to JSON…", IconName::FileBraces, "json"),
+                                    (
+                                        "Run SELECT to SQL (query_result)…",
+                                        IconName::FileCode,
+                                        "sql",
+                                    ),
                                 ] {
                                     let target = owner.clone();
                                     menu = menu.item(
-                                        PopupMenuItem::new(label).disabled(locked).on_click(
-                                            move |_, _, cx| {
+                                        PopupMenuItem::new(label)
+                                            .icon(icon)
+                                            .disabled(locked)
+                                            .on_click(move |_, _, cx| {
                                                 let _ = target
                                                     .update(cx, |this, cx| this.stream(ext, cx));
-                                            },
-                                        ),
+                                            }),
                                     );
                                 }
                                 menu = menu.separator();
                             }
-                            menu.item(PopupMenuItem::new("Save As…").on_click(move |_, _, cx| {
-                                let _ = save.update(cx, |_, cx| {
-                                    cx.emit(Event::SaveConsole { save_as: true })
-                                });
-                            }))
+                            menu.item(
+                                PopupMenuItem::new("Save as…")
+                                    .icon(IconName::Save)
+                                    .action(Box::new(crate::workspace::SaveAs))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = save.update(cx, |_, cx| {
+                                            cx.emit(Event::SaveConsole { save_as: true })
+                                        });
+                                    }),
+                            )
                             .item(
-                                PopupMenuItem::new("Rename Console…").on_click(move |_, _, cx| {
-                                    let _ =
-                                        rename.update(cx, |_, cx| cx.emit(Event::RenameConsole));
-                                }),
+                                PopupMenuItem::new("Rename console…")
+                                    .icon(IconName::Pencil)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = rename
+                                            .update(cx, |_, cx| cx.emit(Event::RenameConsole));
+                                    }),
                             )
                         }
                     }),

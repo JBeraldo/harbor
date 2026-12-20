@@ -61,6 +61,6 @@ Test invariants at the layer that owns them: core tests for session and driver
 contracts, and desktop tests for interaction and workspace behavior. Run
 `cargo test --locked --workspace` for the offline workspace suite. For changes
 to live database behavior, use the disposable database test instructions in the
-[development guide](../../README.md#development). Update the runtime decisions
+[development guide](../development/development.md). Update the runtime decisions
 when changing a documented contract or tradeoff, and update this guide when
 responsibilities or boundaries move.

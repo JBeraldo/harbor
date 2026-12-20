@@ -1,4 +1,5 @@
 use super::{actions::Object, *};
+use crate::components::{dialog_action, dialog_footer, open_dialog};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
@@ -211,21 +212,6 @@ fn property_operations(object: &Object, engine: DatabaseEngine) -> Vec<Operation
         .collect()
 }
 
-fn object_name(object: &Object) -> &str {
-    match object {
-        Object::Database(name)
-        | Object::Table(_, name)
-        | Object::View(_, name)
-        | Object::Trigger(_, name)
-        | Object::Function(_, name)
-        | Object::Procedure(_, name)
-        | Object::Event(_, name)
-        | Object::Column(_, _, name)
-        | Object::Index(_, _, name)
-        | Object::Constraint(_, _, name, _) => name,
-    }
-}
-
 fn combine(
     object: &Object,
     changes: &[(Operation, String, String)],
@@ -234,7 +220,7 @@ fn combine(
     let mut statements = Vec::new();
     for (op, first, second) in changes {
         let sql = if matches!((object, op), (Object::Column(..), Operation::ColumnRename))
-            && first == object_name(object)
+            && first == object.kind_and_name().1
         {
             build(object, Operation::ColumnModify, second, "", true)?
         } else {
@@ -476,7 +462,7 @@ impl AlterDialog {
                 rows.push(Field { label, control });
             };
         let list = |s: &str| s.split(',').map(str::to_owned).collect::<Vec<_>>();
-        let name = object_name(&self.object).to_owned();
+        let name = self.object.kind_and_name().1.to_owned();
         if !engine.is_mysql_family() {
             add("Name", name, "", vec![]);
             self.fields = rows;
@@ -769,6 +755,13 @@ pub(super) fn open(
         loading: true,
         error: None,
     });
+    let (object_kind, object_name) = object.kind_and_name();
+    let title = match &object {
+        Object::Column(_, table, _) | Object::Index(_, table, _) => {
+            format!("Alter {object_kind} · {table}.{object_name}")
+        }
+        _ => format!("Alter {object_kind} · {object_name}"),
+    };
     let reader = session.clone();
     let task = cx.background_spawn(async move {
         if !engine.is_mysql_family() {
@@ -819,37 +812,78 @@ pub(super) fn open(
         });
     })
     .detach();
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let handle = panel.clone();
-        let owner = owner.clone();
-        let session = session.clone();
-        let footer = h_flex().w_full().justify_end().gap_2()
-            .child(Button::new("alter-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-            .child(Button::new("alter-review").primary().label("Review SQL").on_click(move |_, window, cx| {
-                if owner.upgrade().is_none_or(|explorer| explorer.read(cx).connection.as_ref().is_none_or(|connection| !Arc::ptr_eq(&connection.session, &session))) {
-                    handle.update(cx, |panel, cx| { panel.error = Some("The connection changed. Close this dialog and try again.".into()); cx.notify(); }); return;
-                }
-                if owner.upgrade().is_some_and(|explorer| { let explorer = explorer.read(cx); explorer.locked || explorer.selecting || !explorer.connect_allowed }) {
-                    handle.update(cx, |panel, cx| { panel.error = Some("Finish the current operation or staged table edits before continuing.".into()); cx.notify(); }); return;
-                }
-                let result = handle.update(cx, |panel, cx| match panel.sql() {
-                    Ok(sql) => Some((panel.object.clone(), sql)),
-                    Err(error) => { panel.error = Some(error); cx.notify(); None }
+    open_dialog(
+        window,
+        cx,
+        title,
+        gpui_kit::assets::IconName::SquarePen,
+        px(760.),
+        move |dialog, _, cx| {
+            let handle = panel.clone();
+            let owner = owner.clone();
+            let session = session.clone();
+            let review = dialog_action("alter-review", "Review SQL…")
+                .disabled(panel.read(cx).sql().is_err())
+                .primary()
+                .on_click(move |_, window, cx| {
+                    let Some(explorer) = owner.upgrade() else {
+                        return;
+                    };
+                    let current = explorer.read(cx);
+                    let problem = if current
+                        .connection
+                        .as_ref()
+                        .is_none_or(|c| !Arc::ptr_eq(&c.session, &session))
+                    {
+                        Some("The connection changed. Close this dialog and try again.")
+                    } else if current.locked || current.selecting || !current.connect_allowed {
+                        Some(
+                            "Finish the current operation or staged table edits before continuing.",
+                        )
+                    } else {
+                        None
+                    };
+                    let result = handle.update(cx, |panel, cx| {
+                        if let Some(message) = problem {
+                            panel.error = Some(message.to_owned());
+                            cx.notify();
+                            return None;
+                        }
+                        // Invalid changes already have an explanation in the preview.
+                        panel.sql().ok().map(|sql| (panel.object.clone(), sql))
+                    });
+                    if let Some((object, sql)) = result {
+                        window.close_dialog(cx);
+                        explorer.update(cx, |explorer, cx| {
+                            explorer.confirm_action(object, sql, window, cx)
+                        });
+                    }
                 });
-                if let Some((object, sql)) = result {
-                    window.close_dialog(cx);
-                    let _ = owner.update(cx, |explorer, cx| explorer.confirm_action(object, sql, window, cx));
-                }
-            }));
-        crate::components::dialog_surface(dialog, cx).title("Modify").width(px(760.)).centered().overlay_closable(false).footer(footer).child(panel.clone())
-    });
+            let footer = dialog_footer(cx)
+                .child(crate::components::hint(
+                    cx,
+                    "Review the statement before you run it.",
+                ))
+                .child(div().flex_1())
+                .child(
+                    dialog_action("alter-cancel", "Cancel")
+                        .ghost()
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                )
+                .child(review);
+            dialog
+                .overlay_closable(false)
+                .on_ok(|_, _, _| false)
+                .footer(footer)
+                .child(panel.clone())
+        },
+    );
 }
 
 impl Render for AlterDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui_kit::assets::IconName;
         let preview = self.sql();
-        let mut form = v_flex().w_full().gap_2();
+        let mut form = v_flex().w_full().p_1().gap_3();
         let mut checks = h_flex().gap_3().flex_wrap();
         let mut has_checks = false;
         for field in &self.fields {
@@ -937,26 +971,8 @@ impl Render for AlterDialog {
         }
         v_flex()
             .w_full()
-            .gap_4()
-            .pb_2()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(icon(IconName::Table2).text_color(cx.theme().link))
-                    .child(
-                        div()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(object_name(&self.object).to_owned()),
-                    ),
-            )
-            .child(div().h(px(1.)).bg(cx.theme().border))
-            .when(self.loading, |panel| {
-                panel.child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Loading properties…"),
-                )
-            })
+            .gap_3()
+            .pt_2()
             .child(
                 div()
                     .id("modify-properties")
@@ -968,9 +984,14 @@ impl Render for AlterDialog {
                 panel.child(div().text_color(cx.theme().danger).child(error))
             })
             .child(
-                div()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("SQL preview"),
+                h_flex()
+                    .gap_2()
+                    .child(icon(IconName::FileCode).text_color(cx.theme().link))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("SQL preview"),
+                    ),
             )
             .child(
                 div()
@@ -979,14 +1000,19 @@ impl Render for AlterDialog {
                     .h(px(105.))
                     .overflow_y_scroll()
                     .p_3()
-                    .rounded(px(4.))
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .text_color(if preview.is_ok() {
-                        cx.theme().foreground
-                    } else {
-                        cx.theme().muted_foreground
+                    .bg(cx.theme().sidebar)
+                    .when(preview.is_ok(), |r| {
+                        r.font_family(cx.theme().mono_font_family.clone())
+                    })
+                    .when(preview.is_err(), |r| {
+                        r.text_color(if self.values == self.original {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().danger
+                        })
                     })
                     .child(preview.unwrap_or_else(|message| message)),
             )

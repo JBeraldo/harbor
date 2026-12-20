@@ -162,6 +162,7 @@ impl TableView {
             sort_column: spec.sort_column,
             sort_descending: spec.sort_descending,
             equality_filters: spec.equality_filters,
+            cell_filters: spec.cell_filters,
             spreadsheet_safe: csv.safe,
         };
         let tasks = Arc::new(Tasks::default());
@@ -273,15 +274,15 @@ impl TableView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let owner = cx.weak_entity();
+        let current = csv.mappings[i].clone();
         Button::new(("csv-map", i))
             .small()
-            .label(
-                csv.mappings[i]
-                    .clone()
-                    .unwrap_or_else(|| "Ignore column".into()),
-            )
+            .label(current.clone().unwrap_or_else(|| "Ignore column".into()))
+            .dropdown_caret(true)
             .disabled(disabled)
-            .dropdown_menu(move |mut menu, _, cx| {
+            .dropdown_menu(move |menu, _, cx| {
+                let mut menu =
+                    crate::components::choice_menu(menu).accessibility_label("Destination column");
                 let Some(view) = owner.upgrade() else {
                     return menu;
                 };
@@ -295,8 +296,10 @@ impl TableView {
                         .map(|c| Some(c.name.clone())),
                 ) {
                     let owner = owner.clone();
+                    let ignore = name.is_none();
                     menu = menu.item(
                         PopupMenuItem::new(name.clone().unwrap_or_else(|| "Ignore column".into()))
+                            .checked(name == current)
                             .on_click(move |_, _, cx| {
                                 let _ = owner.update(cx, |this, cx| {
                                     if !this.busy()
@@ -309,6 +312,9 @@ impl TableView {
                                 });
                             }),
                     );
+                    if ignore {
+                        menu = menu.separator();
+                    }
                 }
                 menu
             })

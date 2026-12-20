@@ -1,5 +1,5 @@
 use super::{
-    MAX_RESULT_ROWS, QueryResults, SqlValue,
+    CellFilter, MAX_RESULT_ROWS, QueryResults, SqlValue,
     results::{PageRows, collect_result_set},
 };
 #[cfg(test)]
@@ -69,6 +69,7 @@ pub(crate) fn filter_table_page(
             page_size,
             offset,
             equality_filters,
+            cell_filters: &[],
             cursor: None,
         },
     )?;
@@ -117,6 +118,7 @@ pub struct TablePageQuery<'a> {
     pub sort_descending: bool,
     pub page_size: usize,
     pub offset: u64,
+    pub cell_filters: &'a [CellFilter],
     pub equality_filters: &'a [EqualityFilter],
     pub cursor: Option<&'a PageCursor>,
 }
@@ -149,8 +151,7 @@ pub fn read_table_page(
         &[]
     };
     let (mut conditions, mut parameters) =
-        table_conditions(metadata, page.filter_expression, page.equality_filters)
-            .map_err(DatabaseError::Validation)?;
+        table_conditions(metadata, &page).map_err(DatabaseError::Validation)?;
     let cursor = page.cursor.filter(|cursor| {
         page.offset > 0
             && !cursor_order.is_empty()
@@ -231,27 +232,21 @@ fn seek_condition(
 
 pub(crate) fn table_select(
     metadata: &TableMetadata,
-    database: &str,
-    table: &str,
-    filter_expression: Option<&str>,
-    sort_column: Option<&str>,
-    sort_descending: bool,
-    equality_filters: &[EqualityFilter],
+    page: &TablePageQuery<'_>,
 ) -> Result<(String, Vec<Value>), String> {
-    let (conditions, parameters) = table_conditions(metadata, filter_expression, equality_filters)?;
-    let order = metadata.order_columns(sort_column, sort_descending)?;
+    let (conditions, parameters) = table_conditions(metadata, page)?;
+    let order = metadata.order_columns(page.sort_column, page.sort_descending)?;
     Ok((
-        select_table_sql(database, table, &conditions, &order),
+        select_table_sql(page.database, page.table, &conditions, &order),
         parameters,
     ))
 }
 
 fn table_conditions(
     metadata: &TableMetadata,
-    filter_expression: Option<&str>,
-    equality_filters: &[EqualityFilter],
+    page: &TablePageQuery<'_>,
 ) -> Result<(Vec<String>, Vec<Value>), String> {
-    let filter_expression = filter_expression.unwrap_or_default().trim();
+    let filter_expression = page.filter_expression.unwrap_or_default().trim();
     if filter_expression.len() > 2_000 {
         return Err("Filter expression must be 2000 characters or fewer".into());
     }
@@ -263,12 +258,22 @@ fn table_conditions(
     if !filter_expression.is_empty() {
         conditions.push(format!("({filter_expression})"));
     }
-    for filter in equality_filters {
+    for filter in page.equality_filters {
         if !metadata.columns.iter().any(|c| c.name == filter.column) {
             return Err("Related column no longer exists".into());
         }
         conditions.push(format!("{} <=> ?", quote_identifier(&filter.column)));
         parameters.push(filter.value.to_mysql()?);
+    }
+    for filter in page.cell_filters {
+        conditions.push(filter.condition(
+            metadata,
+            crate::connection::DatabaseEngine::MySql,
+            |value| {
+                parameters.push(value.to_mysql()?);
+                Ok("?".into())
+            },
+        )?);
     }
     Ok((conditions, parameters))
 }

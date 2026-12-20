@@ -449,6 +449,7 @@ pub(super) fn exercise_grid(
         page_size: 5,
         offset: 0,
         equality_filters: &[],
+        cell_filters: &[],
         cursor: None,
     };
     let initial = session.read_page(page(), false)?.results;
@@ -532,6 +533,7 @@ pub(super) fn exercise_grid(
         sort_column: Some("body".into()),
         sort_descending: true,
         equality_filters: vec![],
+        cell_filters: vec![],
         spreadsheet_safe: false,
         path: file.to_string_lossy().into_owned(),
     };
@@ -566,6 +568,15 @@ pub(super) fn exercise_grid(
     let failed = transfer()?.import(&import, |_| {})?;
     assert!(failed.error.is_some() && failed.rows == 0, "{failed:?}");
     assert_eq!(session.read_page(page(), false)?.results.rows.len(), 4);
+    export.filter.clear();
+    export.cell_filters.push(crate::database::CellFilter {
+        column: "body".into(),
+        op: crate::database::FilterOp::Equal,
+        value: crate::database::SqlValue::Text("one".into()),
+    });
+    assert_eq!(transfer()?.export(&export, |_| {})?.rows, 1);
+    export.cell_filters.clear();
+    export.filter = "id=1".into();
     export.path = dir.path().join("rows.sql").to_string_lossy().into_owned();
     let done = transfer()?.export(&export, |_| {})?;
     assert_eq!(done.rows, 1, "{done:?}");

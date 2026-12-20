@@ -1,8 +1,12 @@
 use super::*;
+use crate::components::{dialog_action, dialog_footer, hint};
 use gpui_kit::component::{
     Selectable,
     input::{Textarea, TextareaState},
+    scroll::ScrollableElement,
+    tab::{Tab, TabBar},
 };
+use gpui_kit::{ScrollAnchor, ScrollHandle, assets::IconName};
 use harbor_core::profiles::{ConnectionProfile, DatabaseBackend, TlsMode};
 use std::collections::BTreeMap;
 
@@ -34,6 +38,13 @@ struct Fields {
     read_only: bool,
     compression: bool,
     save_pass: bool,
+}
+
+fn advanced_field(key: &str) -> bool {
+    matches!(
+        key,
+        QUERY | TIMEOUT | WRITE | SOCKET | CERT | KEY | KEEPALIVE | INIT
+    )
 }
 
 fn optional(value: Option<impl ToString>) -> String {
@@ -110,6 +121,11 @@ impl Fields {
                 INIT
             } else if self.backend == DatabaseBackend::Sqlite {
                 SQLITE_PATH
+            } else if self.backend == DatabaseBackend::Postgres
+                && !val(SOCKET).is_empty()
+                && !val(SOCKET).starts_with('/')
+            {
+                SOCKET
             } else if message.contains("certificate") {
                 CERT
             } else {
@@ -215,6 +231,9 @@ pub(super) struct Manager {
     save_pass: bool,
     saved_pass: bool,
     advanced: bool,
+    profile_scroll: ScrollHandle,
+    form_scroll: ScrollHandle,
+    invalid_anchor: ScrollAnchor,
     busy: bool,
     checking: bool,
     status: String,
@@ -235,7 +254,7 @@ impl Manager {
             cx.observe(&explorer, |_, _, cx| cx.notify()).detach();
         }
         let baseline = Fields::from_profile(None);
-        let inputs = baseline
+        let inputs: BTreeMap<_, _> = baseline
             .text
             .iter()
             .map(|(&key, val)| {
@@ -244,12 +263,31 @@ impl Manager {
                     cx.new(|cx| {
                         InputState::new(window, cx)
                             .default_value(val.clone())
+                            .placeholder(match key {
+                                NAME => "e.g. Local development",
+                                DATABASE | CA | WRITE | KEEPALIVE | CERT | KEY => "Optional",
+                                _ => "",
+                            })
                             .masked(key == PASSWORD)
                     }),
                 )
             })
             .collect();
         let init = cx.new(|cx| TextareaState::new(window, cx).rows(3));
+        for (&key, input) in &inputs {
+            cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.edited(key, cx);
+                }
+            })
+            .detach();
+        }
+        cx.subscribe(&init, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.edited(INIT, cx);
+            }
+        })
+        .detach();
         let loading = store.clone();
         let task = cx.background_spawn(async move { loading.list() });
         cx.spawn_in(window, async move |this, cx| {
@@ -266,6 +304,7 @@ impl Manager {
             });
         })
         .detach();
+        let form_scroll = ScrollHandle::new();
         Self {
             store,
             owner,
@@ -282,6 +321,9 @@ impl Manager {
             save_pass: false,
             saved_pass: false,
             advanced: false,
+            profile_scroll: ScrollHandle::new(),
+            invalid_anchor: ScrollAnchor::for_handle(form_scroll.clone()),
+            form_scroll,
             busy: true,
             checking: false,
             status: "Loading profiles…".into(),
@@ -309,6 +351,15 @@ impl Manager {
         }
     }
 
+    fn edited(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        if self.invalid == Some(key) || (!self.failed && !self.status.is_empty()) {
+            self.invalid = None;
+            self.failed = false;
+            self.status.clear();
+            cx.notify();
+        }
+    }
+
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
         self.failed = true;
         self.status = message;
@@ -316,7 +367,10 @@ impl Manager {
     }
 
     fn select(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let profile = index.and_then(|i| self.profiles.get(i));
+        let profile = index.and_then(|i| {
+            self.profile_scroll.scroll_to_item(i);
+            self.profiles.get(i)
+        });
         self.id = profile.map_or_else(|| uuid::Uuid::new_v4().to_string(), |p| p.id.clone());
         self.baseline = Fields::from_profile(profile);
         self.backend = self.baseline.backend;
@@ -326,6 +380,8 @@ impl Manager {
         self.read_only = self.baseline.read_only;
         self.compression = self.baseline.compression;
         self.tls = self.baseline.tls;
+        self.advanced = false;
+        self.form_scroll.set_offset(Default::default());
         self.invalid = None;
         self.status.clear();
         self.failed = false;
@@ -367,6 +423,10 @@ impl Manager {
     }
 
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.take().is_some() {
+            cx.notify();
+            return;
+        }
         self.request(Action::Close, window, cx)
     }
 
@@ -403,6 +463,13 @@ impl Manager {
         }
         let store = self.store.clone();
         let id = self.id.clone();
+        self.failed = false;
+        self.status = if profile {
+            "Deleting profile…"
+        } else {
+            "Removing saved password…"
+        }
+        .into();
         self.busy = true;
         cx.notify();
         let task = cx.background_spawn(async move {
@@ -519,12 +586,8 @@ impl Manager {
             Ok(profile) => profile,
             Err((key, message)) => {
                 self.invalid = Some(key);
-                if matches!(
-                    key,
-                    QUERY | TIMEOUT | WRITE | SOCKET | CERT | KEY | KEEPALIVE | INIT
-                ) {
-                    self.advanced = true;
-                }
+                self.advanced = advanced_field(key);
+                self.invalid_anchor.scroll_to(window, cx);
                 if key == INIT {
                     let init = self.init.clone();
                     window.on_next_frame(move |w, cx| {
@@ -578,6 +641,9 @@ impl Manager {
                     Err(e) => return this.fail(e, cx),
                 };
                 this.profiles = profiles;
+                if let Some(index) = this.profiles.iter().position(|p| p.id == this.id) {
+                    this.profile_scroll.scroll_to_item(index);
+                }
                 this.saved_pass = stored || use_saved;
                 if stored {
                     this.inputs[PASSWORD].update(cx, |p, cx| p.set_value("", w, cx))
@@ -598,27 +664,52 @@ impl Manager {
 }
 
 impl Manager {
+    fn editing_locked(&self) -> bool {
+        self.busy || self.pending.is_some()
+    }
+
+    fn field_label(&self, cx: &App, key: &'static str) -> Stateful<Div> {
+        div()
+            .id(key)
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .when(self.invalid == Some(key), |label| {
+                label
+                    .text_color(cx.theme().danger)
+                    .anchor_scroll(Some(self.invalid_anchor.clone()))
+            })
+            .child(
+                if key == DATABASE && self.backend == DatabaseBackend::Postgres {
+                    "Database (blank uses username)"
+                } else {
+                    key
+                },
+            )
+    }
+
     fn field(&self, cx: &App, key: &'static str) -> Div {
         v_flex()
             .flex_none()
             .min_w_0()
             .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(if self.invalid == Some(key) {
-                        cx.theme().danger
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-                    .child(key),
-            )
+            .child(self.field_label(cx, key))
             .child(
                 Input::new(&self.inputs[key])
                     .aria_label(key)
-                    .disabled(self.busy),
+                    .disabled(self.editing_locked())
+                    .when(self.invalid == Some(key), |input| {
+                        input.border_color(cx.theme().danger)
+                    }),
             )
+    }
+
+    fn pair(&self, cx: &App, a: &'static str, b: &'static str) -> Div {
+        h_flex()
+            .items_start()
+            .gap_3()
+            .flex_none()
+            .child(self.field(cx, a).flex_1())
+            .child(self.field(cx, b).flex_1())
     }
 
     fn switch(
@@ -631,9 +722,11 @@ impl Manager {
         Checkbox::new(label)
             .checked(value)
             .label(label)
-            .disabled(self.busy)
+            .text_size(px(13.))
+            .disabled(self.editing_locked())
             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                 *field(this) = *checked;
+                this.edited(label, cx);
                 cx.notify();
             }))
     }
@@ -668,11 +761,13 @@ impl Manager {
 
     fn credentials(&self, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
-            .gap_3()
-            .child(self.field(cx, PASSWORD))
+            .flex_none()
+            .gap_1()
+            .child(self.pair(cx, USER, PASSWORD))
             .child(
                 h_flex()
                     .gap_2()
+                    .min_h(px(26.))
                     .child(self.switch(
                         "Save typed password",
                         |s| &mut s.save_pass,
@@ -680,26 +775,28 @@ impl Manager {
                         cx,
                     ))
                     .when(self.saved_pass, |r| {
-                        r.child("Password saved").child(
-                            Button::new("forget")
-                                .small()
-                                .ghost()
-                                .label("Forget")
-                                .disabled(self.busy || self.checking)
-                                .on_click(cx.listener(|s, _, w, cx| s.remove(false, w, cx))),
-                        )
+                        r.child(div().flex_1())
+                            .child(hint(cx, "Password saved"))
+                            .child(
+                                Button::new("forget")
+                                    .small()
+                                    .ghost()
+                                    .label("Forget password")
+                                    .disabled(self.editing_locked() || self.checking)
+                                    .on_click(cx.listener(|s, _, w, cx| s.remove(false, w, cx))),
+                            )
                     }),
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(12.))
                     .text_color(if DEV_PASSWORDS {
                         cx.theme().warning
                     } else {
                         cx.theme().muted_foreground
                     })
                     .child(if DEV_PASSWORDS {
-                        "Development build. Saved passwords are stored unencrypted in a local file."
+                        "This development build saves passwords in an unencrypted local file."
                     } else {
                         "Saved passwords use your system keyring."
                     }),
@@ -738,6 +835,7 @@ impl Manager {
             "Enter an absolute path to open or create a database, or :memory: for a temporary database."
         };
         v_flex()
+            .flex_none()
             .gap_1()
             .child(
                 h_flex()
@@ -747,7 +845,9 @@ impl Manager {
                     .child(
                         Button::new("browse-sqlite")
                             .label("Browse…")
-                            .disabled(self.busy)
+                            .rounded(px(8.))
+                            .icon(icon(IconName::FolderOpen))
+                            .disabled(self.editing_locked())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.browse_sqlite(window, cx)),
                             ),
@@ -761,158 +861,266 @@ impl Manager {
             )
     }
 
-    fn form(&self, saved: bool, cx: &Context<Self>) -> impl IntoElement {
+    fn connection_fields(&self, saved: bool, cx: &Context<Self>) -> impl IntoElement {
         let sqlite = self.backend == DatabaseBackend::Sqlite;
-        let pair = |a, b| {
+        let mut fields = v_flex().flex_none().gap(px(9.));
+        if !saved {
+            let engines = [
+                ("backend-mysql", DatabaseBackend::MySql),
+                ("backend-postgres", DatabaseBackend::Postgres),
+                ("backend-sqlite", DatabaseBackend::Sqlite),
+            ];
+            fields = fields.child(
+                ButtonGroup::new("database-type")
+                    .disabled(self.editing_locked())
+                    .w_full()
+                    .children(engines.into_iter().map(|(id, backend)| {
+                        let selected = self.backend == backend;
+                        Button::new(id)
+                            .flex_1()
+                            .h(px(30.))
+                            .label(backend_name(backend))
+                            .selected(selected)
+                            .when(selected, |b| {
+                                b.bg(cx.theme().list_active).text_color(cx.theme().link)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_backend(backend, window, cx)
+                            }))
+                    })),
+            );
+        }
+        if sqlite {
+            fields = fields
+                .child(self.field(cx, NAME))
+                .child(self.sqlite_fields(cx));
+        } else {
+            fields = fields
+                .child(self.pair(cx, NAME, DATABASE))
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(self.field(cx, HOST).flex_1())
+                        .child(self.field(cx, PORT).w(px(112.))),
+                )
+                .child(self.credentials(cx))
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .min_h(px(32.))
+                        .child(self.switch("Verified TLS", |s| &mut s.tls, self.tls, cx))
+                        .when(self.tls, |r| r.child(self.field(cx, CA).flex_1()))
+                        .when(!self.tls, |r| {
+                            r.child(
+                                hint(cx, "Unencrypted connections are limited to localhost.")
+                                    .text_color(cx.theme().warning),
+                            )
+                        }),
+                );
+        }
+        fields.child(
             h_flex()
+                .items_start()
                 .gap_3()
-                .child(self.field(cx, a).flex_1())
-                .child(self.field(cx, b).flex_1())
+                .pt_2()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(
+                    self.switch("Production", |s| &mut s.production, self.production, cx)
+                        .flex_1()
+                        .child(hint(cx, "Confirm writes in the SQL console.")),
+                )
+                .child(
+                    self.switch("Read-only", |s| &mut s.read_only, self.read_only, cx)
+                        .flex_1()
+                        .child(hint(cx, "Block writes and startup SQL.")),
+                ),
+        )
+    }
+
+    fn advanced_fields(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut fields = v_flex().flex_none().gap_3();
+        if self.backend == DatabaseBackend::Sqlite {
+            fields = fields.child(self.field(cx, QUERY));
+        } else {
+            let postgres = self.backend == DatabaseBackend::Postgres;
+            fields = fields
+                .child(self.pair(cx, QUERY, TIMEOUT))
+                .child(if postgres {
+                    self.field(cx, KEEPALIVE)
+                } else {
+                    self.pair(cx, WRITE, KEEPALIVE)
+                })
+                .child(v_flex().gap_1().child(self.field(cx, SOCKET)).child(hint(
+                    cx,
+                    if postgres {
+                        "Use the socket directory for a local connection without TCP or TLS."
+                    } else {
+                        "A local Unix socket bypasses TCP and TLS."
+                    },
+                )))
+                .child(self.pair(cx, CERT, KEY))
+                .when(!postgres, |r| {
+                    r.child(self.switch(
+                        "Enable protocol compression",
+                        |s| &mut s.compression,
+                        self.compression,
+                        cx,
+                    ))
+                });
+        }
+        fields.child(
+            v_flex()
+                .gap_1()
+                .child(self.field_label(cx, INIT))
+                .child(
+                    Textarea::new(&self.init)
+                        .aria_label(INIT)
+                        .disabled(self.editing_locked()),
+                )
+                .child(hint(cx, "Runs when each database session opens.")),
+        )
+    }
+
+    fn form(&self, saved: bool, cx: &Context<Self>) -> impl IntoElement {
+        let error_tab = self.invalid.map(advanced_field);
+        let tab = |label: &'static str, advanced| {
+            Tab::new()
+                .label(label)
+                .when(error_tab == Some(advanced), |tab| {
+                    tab.aria_label(format!("{label}, invalid field"))
+                        .suffix(icon(IconName::CircleAlert).text_color(cx.theme().danger))
+                })
+        };
+        let kind = if saved {
+            backend_name(self.backend)
+        } else {
+            "New profile"
         };
         v_flex()
-            .id("profile-form")
-            .overflow_y_scroll()
             .flex_1()
             .min_w_0()
             .h_full()
-            .gap_3()
-            .px_5()
-            .py_2()
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Connection details"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if self.backend == DatabaseBackend::Postgres {
-                                "Leave the database blank to use the username as the database name."
-                            } else {
-                                "Configure how Harbor connects to your database."
-                            }),
-                    ),
-            )
-            .child(h_flex().gap_2().children([
-                ("backend-mysql", "MySQL / MariaDB", DatabaseBackend::MySql),
-                ("backend-postgres", "PostgreSQL", DatabaseBackend::Postgres),
-                ("backend-sqlite", "SQLite", DatabaseBackend::Sqlite),
-            ].into_iter().map(|(id, label, backend)| {
-                Button::new(id)
-                    .small()
-                    .label(label)
-                    .selected(self.backend == backend)
-                    .disabled(self.busy || saved)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose_backend(backend, window, cx)
-                    }))
-            })))
-            .child(self.field(cx, NAME))
-            .when(sqlite, |r| r.child(self.sqlite_fields(cx)))
-            .when(!sqlite, |r| {
-                r.child(pair(HOST, PORT))
-                    .child(pair(USER, DATABASE))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(self.switch("Verified TLS", |s| &mut s.tls, self.tls, cx))
-                            .when(!self.tls, |r| {
-                                r.child(
-                                    div()
-                                        .text_color(cx.theme().warning)
-                                        .child("Unencrypted (localhost only)"),
-                                )
-                            }),
-                    )
-                    .when(self.tls, |r| r.child(self.field(cx, CA)))
-                    .child(self.credentials(cx))
-            })
-            .child(
-                Button::new("advanced")
-                    .small()
-                    .ghost()
-                    .icon(chevron(self.advanced))
-                    .label("Advanced connection options")
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.advanced = !s.advanced;
+                TabBar::new("profile-tabs")
+                    .underline()
+                    .selected_index(usize::from(self.advanced))
+                    .ml_1()
+                    .child(tab("Connection", false))
+                    .child(tab("Advanced", true))
+                    .suffix(hint(cx, kind))
+                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                        this.advanced = *index == 1;
+                        this.form_scroll.set_offset(Default::default());
                         cx.notify();
                     })),
             )
-            .child(self.switch(
-                "Production · confirm console writes",
-                |s| &mut s.production,
-                self.production,
-                cx,
-            ))
-            .child(self.switch(
-                "Read-only · block writes and startup SQL",
-                |s| &mut s.read_only,
-                self.read_only,
-                cx,
-            ))
-            .when(self.advanced, |r| {
-                r.when(sqlite, |r| r.child(self.field(cx, QUERY)))
-                    .when(!sqlite, |r| {
-                        r.child(pair(QUERY, TIMEOUT))
-                            .when(self.backend == DatabaseBackend::MySql, |r| r.child(pair(WRITE, KEEPALIVE)))
-                            .when(self.backend == DatabaseBackend::Postgres, |r| r.child(self.field(cx, KEEPALIVE)))
-                            .child(self.field(cx, SOCKET))
+            .child(
+                v_flex()
+                    .id("profile-form")
+                    .flex_1()
+                    .min_h_0()
+                    .pt_3()
+                    .pb_1()
+                    .pl_1()
+                    .pr_3()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.form_scroll)
+                    .vertical_scrollbar(&self.form_scroll)
+                    .when(self.advanced, |r| r.child(self.advanced_fields(cx)))
+                    .when(!self.advanced, |r| {
+                        r.child(self.connection_fields(saved, cx))
+                    }),
+            )
+    }
+
+    fn profile_row(&self, index: usize, profile: &ConnectionProfile, cx: &Context<Self>) -> Button {
+        let selected = profile.id == self.id;
+        let (symbol, address) = if profile.backend == DatabaseBackend::Sqlite {
+            (IconName::Database, profile.sqlite_path.clone())
+        } else {
+            (
+                IconName::Server,
+                format!("{}@{}:{}", profile.username, profile.host, profile.port),
+            )
+        };
+        let mut detail = format!(
+            "{} · {} · {address}",
+            profile.name,
+            backend_name(profile.backend)
+        );
+        if profile.production {
+            detail.push_str(" · Production");
+        }
+        let tint = if selected {
+            cx.theme().link
+        } else {
+            cx.theme().muted_foreground
+        };
+        Button::new(("profile", index))
+            .ghost()
+            .w_full()
+            .h(px(52.))
+            .px_2()
+            .rounded(px(8.))
+            .disabled(self.editing_locked())
+            .aria_selected(selected)
+            .accessibility_label(detail.clone())
+            .tooltip(detail)
+            .when(selected, |s| s.bg(cx.theme().list_active))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(icon(symbol).with_size(px(16.)).text_color(tint))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .child(if self.backend == DatabaseBackend::Postgres {
-                                        "For a local Unix socket, enter its directory. This bypasses TCP and TLS."
-                                    } else {
-                                        "A Unix socket uses a local connection without TCP or TLS."
-                                    }),
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(profile.name.clone()),
                             )
-                            .child(self.field(cx, CERT))
-                            .child(self.field(cx, KEY))
-                            .when(self.backend == DatabaseBackend::MySql, |r| r.child(self.switch(
-                                "Enable protocol compression",
-                                |s| &mut s.compression,
-                                self.compression,
-                                cx,
-                            )))
-                    })
-                    .child(INIT)
-                    .child(
-                        Textarea::new(&self.init)
-                            .aria_label(INIT)
-                            .disabled(self.busy),
+                            .child(hint(cx, address).truncate()),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .child("Runs when each database session opens."),
-                    )
-            })
+                    .when(profile.production, |r| {
+                        r.child(icon(IconName::CircleAlert).text_color(cx.theme().warning))
+                    }),
+            )
+            .on_click(cx.listener(move |this, _, w, cx| this.request(Action::Select(index), w, cx)))
     }
-}
 
-impl Render for Manager {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let saved = self.profiles.iter().any(|p| p.id == self.id);
-        let profiles = v_flex()
-            .w(px(222.))
+    fn profiles(&self, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .w(px(220.))
             .h_full()
             .p_2()
             .gap_2()
-            .rounded(px(8.))
+            .rounded(px(10.))
             .bg(cx.theme().sidebar)
-            .child(crate::components::section("Saved connections", cx))
+            .child(
+                h_flex()
+                    .px_2()
+                    .h(px(24.))
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Saved connections"),
+                    )
+                    .child(hint(cx, self.profiles.len().to_string())),
+            )
             .child(
                 v_flex()
                     .id("profile-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .gap_1()
-                    .when(self.profiles.is_empty(), |r| {
+                    .when(self.profiles.is_empty() && !self.busy, |r| {
                         r.child(
                             v_flex()
                                 .items_center()
@@ -920,161 +1128,164 @@ impl Render for Manager {
                                 .gap_2()
                                 .flex_1()
                                 .text_color(cx.theme().muted_foreground)
-                                .text_xs()
-                                .child(icon(gpui::assets::IconName::Server).with_size(px(26.)))
-                                .child("No saved connections"),
+                                .child(icon(IconName::Database).with_size(px(24.)))
+                                .child(hint(cx, "No saved connections")),
                         )
                     })
-                    .children(self.profiles.iter().enumerate().map(|(i, p)| {
-                        v_flex()
-                            .id(("profile", i))
-                            .px_2()
-                            .py_2()
-                            .flex_shrink_0()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(cx.theme().list_hover))
-                            .when(p.id == self.id, |s| s.bg(cx.theme().list_active))
-                            .child(div().truncate().child(p.name.clone()))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(if p.backend == DatabaseBackend::Sqlite {
-                                        p.sqlite_path.clone()
-                                    } else {
-                                        format!("{}@{}:{}", p.username, p.host, p.port)
-                                    }),
-                            )
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.request(Action::Select(i), w, cx)
-                            }))
-                    })),
+                    .children(
+                        self.profiles
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| self.profile_row(i, p, cx)),
+                    )
+                    .overflow_y_scroll()
+                    .track_scroll(&self.profile_scroll)
+                    .vertical_scrollbar(&self.profile_scroll),
             )
             .child(
                 Button::new("new-profile")
-                    .small()
+                    .h(px(32.))
                     .label("New connection")
-                    .icon(icon(gpui::assets::IconName::Plus))
-                    .rounded(px(6.))
-                    .disabled(self.busy)
+                    .icon(icon(IconName::Plus))
+                    .rounded(px(8.))
+                    .disabled(self.editing_locked())
                     .on_click(cx.listener(|this, _, w, cx| this.request(Action::New, w, cx))),
-            );
-        let confirming = self.pending.is_some();
-        let deleting = matches!(self.pending, Some(Action::Delete));
+            )
+    }
+
+    fn feedback(&self, cx: &Context<Self>) -> Option<Div> {
+        let (message, color, symbol) = match self.status.as_str() {
+            "" if self.checking => (
+                "Checking for a saved password…",
+                cx.theme().link,
+                IconName::Clock,
+            ),
+            "" if !self.can_connect(cx) => (
+                "Finish current operations and resolve staged changes before connecting.",
+                cx.theme().warning,
+                IconName::CircleAlert,
+            ),
+            "" => return None,
+            message if self.failed => (message, cx.theme().danger, IconName::CircleAlert),
+            message if self.busy => (message, cx.theme().link, IconName::Clock),
+            message => (message, cx.theme().success, IconName::CircleCheck),
+        };
+        Some(
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .rounded(px(8.))
+                .bg(color.opacity(0.08))
+                .text_color(color)
+                .px_3()
+                .py_2()
+                .child(icon(symbol))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .max_h(px(58.))
+                        .child(message.to_owned())
+                        .overflow_y_scrollbar(),
+                ),
+        )
+    }
+
+    fn footer(&self, saved: bool, cx: &Context<Self>) -> Div {
+        let row = dialog_footer(cx).flex_none();
+        if let Some(pending) = &self.pending {
+            let deleting = matches!(pending, Action::Delete);
+            return row
+                .child(icon(IconName::CircleAlert).text_color(cx.theme().danger))
+                .child(div().flex_1().child(
+                    if deleting && self.backend == DatabaseBackend::Sqlite {
+                        "Delete this profile? The SQLite database file will be kept."
+                    } else if deleting {
+                        "Delete this profile and its saved password?"
+                    } else {
+                        "Discard unsaved connection changes?"
+                    },
+                ))
+                .child(
+                    dialog_action("keep", if deleting { "Cancel" } else { "Keep editing" })
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.pending = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    dialog_action(
+                        "confirm",
+                        if deleting {
+                            "Delete profile"
+                        } else {
+                            "Discard"
+                        },
+                    )
+                    .danger()
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        if let Some(action) = s.pending.take() {
+                            s.act(action, w, cx)
+                        }
+                    })),
+                );
+        }
+        row.when(saved, |r| {
+            r.child(
+                dialog_action("delete", "Delete profile…")
+                    .ghost()
+                    .icon(icon(IconName::Trash))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|s, _, w, cx| s.request(Action::Delete, w, cx))),
+            )
+        })
+        .child(div().flex_1())
+        .child(
+            dialog_action("cancel", "Cancel")
+                .ghost()
+                .disabled(self.busy)
+                .on_click(cx.listener(|s, _, w, cx| s.request_close(w, cx))),
+        )
+        .child(
+            dialog_action("save", "Save profile")
+                .disabled(self.busy || self.checking)
+                .on_click(cx.listener(|s, _, w, cx| s.submit(false, w, cx))),
+        )
+        .child(
+            dialog_action("connect", "Save and connect")
+                .primary()
+                .disabled(self.busy || self.checking || !self.can_connect(cx))
+                .on_click(cx.listener(|s, _, w, cx| s.submit(true, w, cx))),
+        )
+    }
+}
+
+fn backend_name(backend: DatabaseBackend) -> &'static str {
+    match backend {
+        DatabaseBackend::MySql => "MySQL / MariaDB",
+        DatabaseBackend::Postgres => "PostgreSQL",
+        DatabaseBackend::Sqlite => "SQLite",
+    }
+}
+
+impl Render for Manager {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let saved = self.profiles.iter().any(|p| p.id == self.id);
         v_flex()
+            .h((w.viewport_size().height - px(135.)).min(px(552.)))
             .gap_3()
             .text_size(px(13.))
             .child(
                 h_flex()
                     .items_start()
-                    .h((w.viewport_size().height - px(265.))
-                        .min(px(492.))
-                        .max(px(230.)))
-                    .child(profiles)
+                    .flex_1()
+                    .min_h_0()
+                    .gap_4()
+                    .child(self.profiles(cx))
                     .child(self.form(saved, cx)),
             )
-            .when(!self.status.is_empty(), |r| {
-                r.child(
-                    div()
-                        .text_color(if self.failed {
-                            cx.theme().danger
-                        } else {
-                            cx.theme().link
-                        })
-                        .child(self.status.clone()),
-                )
-            })
-            .when(confirming, |r| {
-                r.child(
-                    h_flex()
-                        .pt_3()
-                        .border_t_1()
-                        .border_color(cx.theme().border.opacity(0.6))
-                        .gap_2()
-                        .child(div().flex_1().child(
-                            if deleting && self.backend == DatabaseBackend::Sqlite {
-                                "Delete this profile? The SQLite database file will be kept."
-                            } else if deleting {
-                                "Delete this profile and its saved password?"
-                            } else {
-                                "Discard unsaved connection changes?"
-                            },
-                        ))
-                        .child(
-                            Button::new("keep")
-                                .rounded(px(6.))
-                                .px_4()
-                                .label(if deleting { "Cancel" } else { "Keep editing" })
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.pending = None;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("confirm")
-                                .rounded(px(6.))
-                                .px_4()
-                                .danger()
-                                .label(if deleting { "Delete" } else { "Discard" })
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    if let Some(action) = s.pending.take() {
-                                        s.act(action, w, cx)
-                                    }
-                                })),
-                        ),
-                )
-            })
-            .when(!confirming, |r| {
-                r.child(
-                    h_flex()
-                        .pt_3()
-                        .border_t_1()
-                        .border_color(cx.theme().border.opacity(0.6))
-                        .gap_2()
-                        .when(saved, |r| {
-                            r.child(
-                                Button::new("delete")
-                                    .rounded(px(6.))
-                                    .px_4()
-                                    .ghost()
-                                    .label("Delete")
-                                    .disabled(self.busy)
-                                    .on_click(
-                                        cx.listener(|s, _, w, cx| s.request(Action::Delete, w, cx)),
-                                    ),
-                            )
-                        })
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("cancel")
-                                .rounded(px(6.))
-                                .px_4()
-                                .ghost()
-                                .label("Cancel")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|s, _, w, cx| s.request_close(w, cx))),
-                        )
-                        .child(
-                            Button::new("save")
-                                .rounded(px(6.))
-                                .px_4()
-                                .label("Save profile")
-                                .disabled(self.busy || self.checking)
-                                .on_click(cx.listener(|s, _, w, cx| s.submit(false, w, cx))),
-                        )
-                        .child(
-                            Button::new("connect")
-                                .rounded(px(6.))
-                                .px_4()
-                                .primary()
-                                .label("Connect")
-                                .disabled(self.busy || self.checking || !self.can_connect(cx))
-                                .on_click(cx.listener(|s, _, w, cx| s.submit(true, w, cx))),
-                        ),
-                )
-            })
+            .when(self.pending.is_none(), |r| r.children(self.feedback(cx)))
+            .child(self.footer(saved, cx))
     }
 }
 
@@ -1092,7 +1303,7 @@ mod tests {
     ) {
         use gpui_kit::{
             base::Root,
-            test::{TestAppContextExt, TestWindowExt},
+            test::{TestAppContextExt, TestQueryExt, TestWindowExt},
         };
         use std::time::Duration;
         cx.update(crate::init);
@@ -1110,6 +1321,7 @@ mod tests {
             Root::new(entity, window, cx)
         });
         let explorer = explorer.unwrap();
+        cx.simulate_window_resize(handle.into(), gpui::size(px(980.), px(640.)));
         cx.update_window(handle.into(), |_, window, cx| {
             explorer.update(cx, |explorer, cx| explorer.manage(window, cx));
         })
@@ -1129,9 +1341,28 @@ mod tests {
             window.render_frame(cx);
             assert_ne!(window.find("connect").disabled(), Some(true));
             assert_ne!(window.find("save").disabled(), Some(true));
+            assert!(window.find_by_label("Read-only").visible());
             window.click("backend-sqlite", cx);
             window.render_frame(cx);
             assert_ne!(window.find("connect").disabled(), Some(true));
+            assert!(window.find("browse-sqlite").visible());
+            let before = window.find("connect").bounds();
+            window.within("profile-tabs").click(1usize, cx);
+            window.render_frame(cx);
+            assert!(window.find_by_label(QUERY).visible());
+            assert!(window.try_find("browse-sqlite").is_none());
+            window.click("save", cx);
+            window.render_frame(cx);
+            assert!(window.find("browse-sqlite").visible());
+            assert!(window.find_by_label(NAME).visible());
+            assert!(window.find_by_label("Connection, invalid field").visible());
+            assert_eq!(before, window.find("connect").bounds());
+            window.click("cancel", cx);
+            window.render_frame(cx);
+            assert!(window.find("confirm").visible());
+            assert_eq!(window.find("backend-mysql").disabled(), Some(true));
+            window.click("keep", cx);
+            window.render_frame(cx);
             assert!(window.find("browse-sqlite").visible());
             window.click("backend-mysql", cx);
             window.render_frame(cx);
@@ -1207,6 +1438,8 @@ mod tests {
         form.text.insert(DATABASE, "app".into());
         let profile = form.validate("pg", false).unwrap();
         assert!(Fields::from_profile(Some(&profile)) == form);
+        form.text.insert(SOCKET, "relative".into());
+        assert_eq!(form.validate("pg", false).unwrap_err().0, SOCKET);
     }
 
     #[test]

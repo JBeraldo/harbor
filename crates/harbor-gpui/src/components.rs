@@ -1,12 +1,14 @@
 //! Shared GPUI controls. Keep action handlers and session checks with their owners.
-use crate::appearance::{Backdrop, settings};
+mod dialog;
+pub use dialog::{dialog_action, dialog_footer, open_dialog};
 use gpui_kit::{
     App, ParentElement, PromptLevel, SharedString, Styled, Window,
     assets::IconName,
     component::{
-        ActiveTheme, Icon, Sizable, Theme,
+        ActiveTheme, Icon, Side, Sizable, Theme,
         button::{Button, ButtonVariants},
         h_flex,
+        menu::PopupMenu,
     },
     div, px,
 };
@@ -73,24 +75,16 @@ pub fn hint(cx: &App, text: impl Into<SharedString>) -> gpui::Div {
         .child(text.into())
 }
 
-pub fn dialog_surface(
-    dialog: gpui::component::dialog::Dialog,
-    cx: &App,
-) -> gpui::component::dialog::Dialog {
-    let theme = Theme::global(cx);
-    let opacity = match settings(cx).backdrop {
-        Backdrop::Opaque => 1.0,
-        Backdrop::Subtle => 0.97,
-        Backdrop::Standard => 0.93,
-    };
-    dialog
-        .bg(theme.background.opacity(opacity))
-        .border_color(
-            theme
-                .foreground
-                .opacity(if theme.is_dark() { 0.16 } else { 0.14 }),
-        )
-        .rounded(px(16.))
+pub fn action_menu(menu: PopupMenu) -> PopupMenu {
+    menu.min_w(px(216.)).max_w(px(400.)).check_side(Side::Right)
+}
+
+pub fn choice_menu(menu: PopupMenu) -> PopupMenu {
+    menu.min_w(px(190.))
+        .max_w(px(380.))
+        .check_side(Side::Right)
+        .scrollable(true)
+        .max_h(px(360.))
 }
 
 pub fn glass(cx: &App) -> gpui::Div {

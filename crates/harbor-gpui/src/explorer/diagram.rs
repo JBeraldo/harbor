@@ -13,13 +13,14 @@ pub(super) fn open(
 ) {
     let title = format!("Schema diagram · {}", namespace.as_deref().unwrap_or(&db));
     let diagram = cx.new(|cx| Diagram::new(connection, db, namespace, initial, window, cx));
-    window.open_dialog(cx, move |dialog, window, cx| {
-        crate::components::dialog_surface(dialog, cx)
-            .title(title.clone())
-            .width(window.viewport_size().width - px(40.))
-            .centered()
-            .child(diagram.clone())
-    });
+    crate::components::open_dialog(
+        window,
+        cx,
+        title,
+        gpui_kit::assets::IconName::Network,
+        px(1440.),
+        move |dialog, _, _| dialog.child(diagram.clone()),
+    );
 }
 
 const CARD: f32 = 272.;
@@ -280,42 +281,43 @@ impl Diagram {
             .filter(|name| name.to_lowercase().contains(&filter))
             .collect::<Vec<_>>();
         let count = self.chosen.len();
+        let select_all = crate::components::text_action("select-all", "Select all")
+            .accessibility_label("Select all tables")
+            .disabled(count == self.schema.len())
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.chosen = s.schema.keys().cloned().collect();
+                s.unavailable = false;
+                s.refresh();
+                cx.notify()
+            }));
+        let clear = crate::components::text_action("clear", "Clear")
+            .accessibility_label("Clear selection")
+            .disabled(count == 0)
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.chosen.clear();
+                s.unavailable = false;
+                s.refresh();
+                cx.notify()
+            }));
         v_flex()
-            .w(px(250.))
+            .w(px(254.))
             .h_full()
-            .p_2()
+            .p_3()
             .gap_2()
             .bg(cx.theme().sidebar)
+            .rounded(px(10.))
             .child(
-                Button::new("select-all")
-                    .small()
-                    .label("Select all tables")
-                    .disabled(count == self.schema.len())
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.chosen = s.schema.keys().cloned().collect();
-                        s.refresh();
-                        cx.notify()
-                    })),
-            )
-            .child(
-                Button::new("clear")
-                    .small()
-                    .label("Clear selection")
-                    .disabled(count == 0)
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.chosen.clear();
-                        s.unavailable = false;
-                        s.refresh();
-                        cx.notify()
-                    })),
-            )
-            .child(
-                Button::new("export-mermaid")
-                    .small()
-                    .primary()
-                    .label("Export Mermaid")
-                    .disabled(count == 0 || self.exporting)
-                    .on_click(cx.listener(|s, _, _, cx| s.export(cx))),
+                h_flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Tables"),
+                    )
+                    .child(crate::components::hint(
+                        cx,
+                        format!("{count} of {} selected", self.schema.len()),
+                    )),
             )
             .child(
                 Input::new(&self.search)
@@ -323,6 +325,7 @@ impl Diagram {
                     .cleanable(true)
                     .aria_label("Search diagram tables"),
             )
+            .child(h_flex().justify_between().child(select_all).child(clear))
             .when(count > 100, |root| {
                 root.child(
                     div()
@@ -337,7 +340,6 @@ impl Diagram {
                         .child(self.error.clone()),
                 )
             })
-            .child(format!("Tables ({count}/{})", self.schema.len()))
             .child(
                 v_flex()
                     .id("diagram-tables")
@@ -345,7 +347,7 @@ impl Diagram {
                     .min_h_0()
                     .overflow_y_scroll()
                     .gap_2()
-                    .when(filtered.is_empty(), |root| {
+                    .when(!filter.is_empty() && filtered.is_empty(), |root| {
                         root.child("No tables match your search.")
                     })
                     .children(filtered.into_iter().map(|name| {
@@ -364,6 +366,21 @@ impl Diagram {
                                 cx.notify();
                             }))
                     })),
+            )
+            .child(
+                crate::components::dialog_action(
+                    "export-mermaid",
+                    if self.exporting {
+                        "Exporting…"
+                    } else {
+                        "Export Mermaid…"
+                    },
+                )
+                .w_full()
+                .icon(icon(IconName::Download))
+                .primary()
+                .disabled(count == 0 || self.exporting)
+                .on_click(cx.listener(|s, _, _, cx| s.export(cx))),
             )
     }
 
@@ -492,6 +509,9 @@ impl Diagram {
             .child(
                 div()
                     .id("diagram")
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(cx.theme().border)
                     .focusable()
                     .tab_stop(true)
                     .relative()
@@ -599,7 +619,7 @@ impl Diagram {
 impl Render for Diagram {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
-            .h(window.viewport_size().height - px(160.))
+            .h(window.viewport_size().height - px(144.))
             .w_full()
             .gap_3()
             .text_size(px(13.))

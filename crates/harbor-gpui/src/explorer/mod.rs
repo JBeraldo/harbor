@@ -6,8 +6,14 @@ mod cache;
 mod diagram;
 mod manager;
 mod mermaid;
+mod quick_open;
 
-use crate::{Connection, Event, config_dir};
+use crate::{
+    Connection, Event,
+    components::{action_menu, choice_menu},
+    config_dir,
+};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Disableable, Sizable, WindowExt,
     button::*,
@@ -264,21 +270,24 @@ impl Explorer {
         let store = self.store.clone();
         let owner = cx.weak_entity();
         let manager = cx.new(|cx| manager::Manager::new(store, owner, window, cx));
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let handle = manager.clone();
-            crate::components::dialog_surface(dialog, cx)
-                .title("Connection Manager")
-                .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
-                .width(px(870.))
-                .centered()
-                .overlay_closable(false)
-                .on_ok(|_, _, _| false)
-                .on_cancel(move |_, window, cx| {
-                    handle.update(cx, |view, cx| view.request_close(window, cx));
-                    false
-                })
-                .child(manager.clone())
-        });
+        crate::components::open_dialog(
+            window,
+            cx,
+            "Connection Manager",
+            gpui_kit::assets::IconName::Server,
+            px(870.),
+            move |dialog, _, _| {
+                let handle = manager.clone();
+                dialog
+                    .overlay_closable(false)
+                    .on_ok(|_, _, _| false)
+                    .on_cancel(move |_, window, cx| {
+                        handle.update(cx, |view, cx| view.request_close(window, cx));
+                        false
+                    })
+                    .child(manager.clone())
+            },
+        );
     }
 
     pub(crate) fn connected(&mut self, connection: Connection, cx: &mut Context<Self>) {
@@ -518,25 +527,79 @@ impl Explorer {
 
 fn item(
     owner: &WeakEntity<Explorer>,
-    label: &'static str,
-    action: impl Fn(&mut Explorer, &mut Window, &mut Context<Explorer>) + 'static,
+    label: impl Into<SharedString>,
+    icon: IconName,
+    action: impl Fn(&mut Explorer, &mut Window, &mut Context<Explorer>) + Clone + 'static,
 ) -> PopupMenuItem {
     let target = owner.clone();
-    PopupMenuItem::new(label).on_click(move |_, window, cx| {
-        let _ = target.update(cx, |this, cx| action(this, window, cx));
-    })
+    PopupMenuItem::new(label)
+        .icon(icon)
+        .on_click(move |_, window, cx| {
+            // Dismiss the menu before a new dialog records where to return focus.
+            let target = target.clone();
+            let action = action.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = target.update(cx, |this, cx| action(this, window, cx));
+            });
+        })
 }
 
 fn panel_menu(menu: PopupMenu, owner: &WeakEntity<Explorer>) -> PopupMenu {
-    menu.item(item(owner, "Dock on the left", |_, _, cx| {
-        cx.emit(Event::DockRight(false))
-    }))
-    .item(item(owner, "Dock on the right", |_, _, cx| {
-        cx.emit(Event::DockRight(true))
-    }))
-    .item(item(owner, "Hide Database Explorer", |_, _, cx| {
-        cx.emit(Event::HideExplorer)
-    }))
+    action_menu(menu)
+        .accessibility_label("Explorer options")
+        .item(item(owner, "Dock left", IconName::PanelLeft, |_, _, cx| {
+            cx.emit(Event::DockRight(false))
+        }))
+        .item(item(
+            owner,
+            "Dock right",
+            IconName::PanelRight,
+            |_, _, cx| cx.emit(Event::DockRight(true)),
+        ))
+        .separator()
+        .item(item(
+            owner,
+            "Hide explorer",
+            IconName::EyeOff,
+            |_, _, cx| cx.emit(Event::HideExplorer),
+        ))
+}
+
+fn visibility_item(
+    owner: &WeakEntity<Explorer>,
+    submenu: &WeakEntity<PopupMenu>,
+    name: String,
+) -> PopupMenuItem {
+    let explorer = owner.clone();
+    let submenu = submenu.clone();
+    let label = name.clone();
+    let target = owner.clone();
+    PopupMenuItem::element(move |_, cx| {
+        let visible = explorer
+            .upgrade()
+            .is_some_and(|owner| !owner.read(cx).hidden.contains(&label));
+        let explorer = explorer.clone();
+        let name = label.clone();
+        let submenu = submenu.clone();
+        Checkbox::new(SharedString::from(format!("database-visibility:{name}")))
+            .small()
+            .w_full()
+            .label(name.clone())
+            .checked(visible)
+            .on_click(move |checked, _, cx| {
+                // Keep the submenu open for consecutive pointer toggles.
+                cx.stop_propagation();
+                let _ = explorer.update(cx, |this, cx| this.visibility(name.clone(), *checked, cx));
+                let _ = submenu.update(cx, |_, cx| cx.notify());
+            })
+    })
+    .accessibility_label(name.clone())
+    .on_click(move |_, _, cx| {
+        // Enter activates the enclosing menu item rather than the checkbox.
+        let _ = target.update(cx, |this, cx| {
+            this.visibility(name.clone(), this.hidden.contains(&name), cx)
+        });
+    })
 }
 
 use crate::components::small_icon as tool;
@@ -558,12 +621,11 @@ fn row(cx: &App, id: impl Into<ElementId>, depth: f32) -> Stateful<Div> {
         .focus_visible(|s| s.bg(cx.theme().list_active))
 }
 
-fn icon(name: gpui_kit::assets::IconName) -> gpui_kit::component::Icon {
+fn icon(name: IconName) -> gpui_kit::component::Icon {
     gpui_kit::component::Icon::new(name).small()
 }
 
 fn chevron(show: bool) -> gpui_kit::component::Icon {
-    use gpui_kit::assets::IconName;
     icon(if show {
         IconName::ChevronDown
     } else {
@@ -662,7 +724,7 @@ impl Explorer {
                         cx.stop_propagation();
                     })),
             )
-            .child(icon(gpui_kit::assets::IconName::Table2).text_color(cx.theme().link))
+            .child(icon(IconName::Table2).text_color(cx.theme().link))
             .child(div().truncate().child(name.to_owned()))
             .when(pinned && !view, |r| r.child(div().text_xs().child("★")))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
@@ -696,26 +758,62 @@ impl Explorer {
                         } else {
                             "Open table data"
                         },
+                        IconName::Table2,
                         move |this, _, cx| this.table(data.0.clone(), data.1.clone(), false, cx),
                     )
                     .disabled(busy),
                 );
                 let menu = menu.when_some(select.clone(), |menu, sql| {
                     menu.item(
-                        item(&owner, "Open SELECT in SQL console", move |_, _, cx| {
-                            cx.emit(Event::NewConsole(sql.clone()))
-                        })
+                        item(
+                            &owner,
+                            "Open SELECT in SQL console",
+                            IconName::SquareTerminal,
+                            move |_, _, cx| cx.emit(Event::NewConsole(sql.clone())),
+                        )
                         .disabled(busy),
                     )
                 });
+                let menu = menu
+                    .item(
+                        item(
+                            &owner,
+                            if view {
+                                "Show view definition"
+                            } else {
+                                "Show table definition"
+                            },
+                            IconName::FileCode,
+                            move |this, _, cx| this.table(ddl.0.clone(), ddl.1.clone(), true, cx),
+                        )
+                        .disabled(busy),
+                    )
+                    .when(!view, |menu| {
+                        menu.item(
+                            item(
+                                &owner,
+                                "View table diagram",
+                                IconName::Network,
+                                move |this, w, cx| {
+                                    this.diagram(diagram.0.clone(), Some(diagram.1.clone()), w, cx)
+                                },
+                            )
+                            .disabled(busy),
+                        )
+                    });
                 let pin = pin.clone();
                 let menu = menu.when(!view, |menu| {
-                    menu.item(item(
+                    menu.separator().item(item(
                         &owner,
                         if pinned {
                             "Unpin table"
                         } else {
                             "Pin table to top"
+                        },
+                        if pinned {
+                            IconName::StarOff
+                        } else {
+                            IconName::Star
                         },
                         move |this, _, cx| {
                             if !this.pinned.remove(&pin) {
@@ -742,26 +840,6 @@ impl Explorer {
                     ))
                 });
                 actions::menu(menu, &owner, object, mutation_busy, engine)
-                    .item(
-                        item(
-                            &owner,
-                            if view {
-                                "Show view definition"
-                            } else {
-                                "View table definition"
-                            },
-                            move |this, _, cx| this.table(ddl.0.clone(), ddl.1.clone(), true, cx),
-                        )
-                        .disabled(busy),
-                    )
-                    .when(!view, |menu| {
-                        menu.item(
-                            item(&owner, "View table diagram", move |this, w, cx| {
-                                this.diagram(diagram.0.clone(), Some(diagram.1.clone()), w, cx)
-                            })
-                            .disabled(busy),
-                        )
-                    })
             });
         let mut group = v_flex().w_full().child(base);
         if expanded {
@@ -884,7 +962,6 @@ impl Explorer {
         items: Vec<(String, Option<String>, actions::Object)>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        use gpui_kit::assets::IconName;
         let key = (table.to_owned(), label);
         let opened = self.catalogs[db].expanded_table_groups.contains(&key);
         let database = db.to_owned();
@@ -961,10 +1038,9 @@ impl Explorer {
                                 }
                             }))
                             .context_menu(move |menu, _, _| {
-                                if view {
-                                    return menu;
-                                }
-                                actions::menu(menu, &owner, object.clone(), busy, engine)
+                                // A view's columns can be copied, but never altered as table columns.
+                                let ddl_engine = if view { None } else { engine };
+                                actions::menu(menu, &owner, object.clone(), busy, ddl_engine)
                             })
                         }),
                 )
@@ -978,7 +1054,6 @@ impl Explorer {
         filter: &str,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        use gpui_kit::assets::IconName;
         let catalog = self.catalogs.get(db);
         let expanded = if filter.is_empty() {
             catalog.is_some_and(|c| c.expanded)
@@ -1043,37 +1118,60 @@ impl Explorer {
                             } else {
                                 "Expand database"
                             },
+                            if expanded {
+                                IconName::ChevronsDownUp
+                            } else {
+                                IconName::ChevronsUpDown
+                            },
                             move |this, _, cx| this.toggle(&toggle, cx),
                         ));
                         let menu = menu
                             .when(!postgres, |menu| {
                                 menu.item(
-                                    item(&owner, "Use database for SQL", move |this, w, cx| {
-                                        this.select_database(select.clone(), w, cx)
-                                    })
+                                    item(
+                                        &owner,
+                                        "Use database for SQL",
+                                        IconName::Database,
+                                        move |this, w, cx| {
+                                            this.select_database(select.clone(), w, cx)
+                                        },
+                                    )
+                                    .checked(is_active)
                                     .disabled(busy),
                                 )
                             })
                             .item(
-                                item(&owner, "View schema diagram", move |this, w, cx| {
-                                    this.diagram(chart.clone(), None, w, cx)
-                                })
+                                item(
+                                    &owner,
+                                    "Refresh database objects",
+                                    IconName::RefreshCw,
+                                    move |this, _, cx| this.load(refresh.clone(), false, cx),
+                                )
+                                .disabled(busy),
+                            )
+                            .separator()
+                            .item(
+                                item(
+                                    &owner,
+                                    "View schema diagram",
+                                    IconName::Network,
+                                    move |this, w, cx| this.diagram(chart.clone(), None, w, cx),
+                                )
                                 .disabled(busy),
                             )
                             .when(engine.is_some(), |menu| {
                                 menu.item(
-                                    item(&owner, "Back up database…", move |_, _, cx| {
-                                        cx.emit(Event::BackupDatabase(backup.clone()))
-                                    })
+                                    item(
+                                        &owner,
+                                        "Back up database…",
+                                        IconName::DatabaseBackup,
+                                        move |_, _, cx| {
+                                            cx.emit(Event::BackupDatabase(backup.clone()))
+                                        },
+                                    )
                                     .disabled(busy),
                                 )
                             });
-                        let menu = menu.item(
-                            item(&owner, "Refresh database objects", move |this, _, cx| {
-                                this.load(refresh.clone(), false, cx)
-                            })
-                            .disabled(busy),
-                        );
                         actions::menu(menu, &owner, object, mutation_busy, engine)
                     }),
             );
@@ -1302,7 +1400,6 @@ impl Explorer {
         filter: &str,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        use gpui_kit::assets::IconName;
         let opened = if filter.is_empty() {
             self.catalogs[db].expanded_objects.contains(label)
         } else {
@@ -1411,7 +1508,7 @@ impl Explorer {
         let count = databases.iter().filter(|db| !hidden.contains(*db)).count();
         let source = row(cx, "source", 0.)
             .child(chevron(show))
-            .child(icon(gpui_kit::assets::IconName::Database))
+            .child(icon(IconName::Database))
             .child(div().truncate().child(connection.info.profile_name.clone()))
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.toggle_search_collapse("root".into(), cx) {
@@ -1426,62 +1523,58 @@ impl Explorer {
                 let unavailable = active.is_none() || busy;
                 let databases = databases.clone();
                 let target = owner.clone();
-                menu.submenu(
-                    format!("Databases {count}/{}", databases.len()),
-                    window,
-                    cx,
-                    move |mut menu, _, menu_cx| {
-                        let submenu = menu_cx.weak_entity();
-                        for db in &databases {
-                            let name = db.clone();
-                            let target = target.clone();
-                            let submenu = submenu.clone();
-                            menu = menu.item(PopupMenuItem::element(move |_, cx| {
-                                let visible = target
-                                    .upgrade()
-                                    .is_some_and(|owner| !owner.read(cx).hidden.contains(&name));
-                                let target = target.clone();
-                                let name = name.clone();
-                                let submenu = submenu.clone();
-                                Checkbox::new(SharedString::from(format!(
-                                    "database-visibility:{name}"
-                                )))
-                                .label(name.clone())
-                                .checked(visible)
-                                .on_click(
-                                    move |checked, _, cx| {
-                                        cx.stop_propagation();
-                                        let _ = target.update(cx, |this, cx| {
-                                            this.visibility(name.clone(), *checked, cx)
-                                        });
-                                        let _ = submenu.update(cx, |_, cx| cx.notify());
-                                    },
-                                )
-                            }));
-                        }
-                        menu
-                    },
-                )
-                .item(item(&owner, "Connection settings", |_, _, cx| {
-                    cx.emit(Event::Manage)
-                }))
-                .item(item(&owner, "New SQL console", |_, _, cx| {
-                    cx.emit(Event::NewConsole(String::new()))
-                }))
-                .item(
-                    item(&owner, "Refresh database objects", move |this, _, cx| {
-                        if let Some(db) = &active {
-                            this.load(db.clone(), false, cx)
-                        }
-                    })
-                    .disabled(unavailable),
-                )
-                .item(
-                    item(&owner, "Disconnect", |_, _, cx| {
-                        cx.emit(Event::RequestDisconnect)
-                    })
-                    .disabled(busy),
-                )
+                action_menu(menu)
+                    .accessibility_label("Connection actions")
+                    .item(
+                        item(
+                            &owner,
+                            "New SQL console",
+                            IconName::SquarePen,
+                            |_, _, cx| cx.emit(Event::NewConsole(String::new())),
+                        )
+                        .action(Box::new(crate::workspace::NewConsole)),
+                    )
+                    .item(
+                        item(
+                            &owner,
+                            "Refresh database objects",
+                            IconName::RefreshCw,
+                            move |this, _, cx| {
+                                if let Some(db) = &active {
+                                    this.load(db.clone(), false, cx)
+                                }
+                            },
+                        )
+                        .disabled(unavailable),
+                    )
+                    .separator()
+                    .submenu_with_icon(
+                        Some(IconName::Database.into()),
+                        format!("Visible databases ({count}/{})", databases.len()),
+                        window,
+                        cx,
+                        move |menu, _, menu_cx| {
+                            let mut menu = choice_menu(menu);
+                            let submenu = menu_cx.weak_entity();
+                            for db in &databases {
+                                menu = menu.item(visibility_item(&target, &submenu, db.clone()));
+                            }
+                            menu
+                        },
+                    )
+                    .item(item(
+                        &owner,
+                        "Connections…",
+                        IconName::Server,
+                        |_, _, cx| cx.emit(Event::Manage),
+                    ))
+                    .separator()
+                    .item(
+                        item(&owner, "Disconnect", IconName::Power, |_, _, cx| {
+                            cx.emit(Event::RequestDisconnect)
+                        })
+                        .disabled(busy),
+                    )
             });
         let databases = &connection.info.databases;
         let visible = databases
@@ -1540,7 +1633,6 @@ impl Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui_kit::assets::IconName;
         let panel = cx.weak_entity();
         let context = panel.clone();
         let active = self.connection.as_ref().and_then(|c| c.database.clone());

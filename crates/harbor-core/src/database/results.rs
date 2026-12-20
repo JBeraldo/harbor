@@ -48,6 +48,8 @@ pub struct QueryResults {
     pub columns: Vec<String>,
     pub foreign_key_values: Vec<HashMap<String, SqlValue>>,
     pub rows: Vec<Vec<String>>,
+    #[serde(skip)]
+    pub cell_kinds: Vec<Vec<super::CellKind>>,
     pub null_cells: Vec<Vec<bool>>,
     pub truncated_cells: Vec<Vec<bool>>,
     pub binary_columns: Vec<bool>,
@@ -317,6 +319,7 @@ pub(super) fn collect_result_set<T: Protocol>(
     let affected_rows = query_result.affected_rows();
 
     let mut rows = Vec::new();
+    let mut cell_kinds = Vec::new();
     let mut foreign_key_values = Vec::new();
     let mut null_cells = Vec::new();
     let mut truncated_cells = Vec::new();
@@ -366,7 +369,7 @@ pub(super) fn collect_result_set<T: Protocol>(
             let cost = PREVIEW_ROW_OVERHEAD
                 + values
                     .iter()
-                    .map(|v| size_of::<String>() + v.capacity() + 2)
+                    .map(|v| size_of::<String>() + v.capacity() + 3)
                     .sum::<usize>();
             let Some(next) = left.checked_sub(cost) else {
                 truncated = true;
@@ -377,7 +380,7 @@ pub(super) fn collect_result_set<T: Protocol>(
         let null_values = (0..columns.len())
             .map(|index| matches!(row.as_ref(index), Some(Value::NULL)))
             .collect();
-        let truncated_values = (0..columns.len())
+        let truncated_values: Vec<bool> = (0..columns.len())
             .map(|index| {
                 row.as_ref(index).is_some_and(|value| {
                     is_display_truncated(value, binary_columns.get(index).copied().unwrap_or(false))
@@ -402,6 +405,26 @@ pub(super) fn collect_result_set<T: Protocol>(
             row_versions.push(hash_row(&row));
             row_keys.push(keys);
         }
+        cell_kinds.push(
+            row.columns_ref()
+                .iter()
+                .enumerate()
+                .map(|(i, col)| {
+                    use super::CellKind;
+                    match row.as_ref(i) {
+                        None => CellKind::Unavailable,
+                        _ if binary_columns[i] => CellKind::Binary,
+                        Some(Value::Bytes(b))
+                            if !truncated_values[i] && std::str::from_utf8(b).is_err() =>
+                        {
+                            CellKind::Unavailable
+                        }
+                        _ if col.column_type().is_numeric_type() => CellKind::Number,
+                        _ => CellKind::Text,
+                    }
+                })
+                .collect(),
+        );
         rows.push(values);
         null_cells.push(null_values);
         truncated_cells.push(truncated_values);
@@ -410,6 +433,7 @@ pub(super) fn collect_result_set<T: Protocol>(
     Ok((
         QueryResults {
             foreign_key_values,
+            cell_kinds,
             columns,
             rows,
             null_cells,

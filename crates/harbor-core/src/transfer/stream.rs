@@ -23,7 +23,7 @@ impl Field {
             Self::Text(s) | Self::Binary(s) | Self::Number(s) => Some(s),
         }
     }
-    fn sql(&self, engine: DatabaseEngine) -> String {
+    pub(crate) fn sql(&self, engine: DatabaseEngine) -> String {
         match self {
             Self::Null => "NULL".into(),
             Self::Binary(hex) => format!("X'{}'", &hex[2..]),

@@ -21,7 +21,8 @@ use gpui_kit::{
     component::{ActiveTheme, Icon},
 };
 use harbor_core::{
-    database::{QueryResults, RowChange, SqlValue},
+    connection::DatabaseEngine,
+    database::{CellFilter, FilterOp, QueryResults, RowChange, SqlValue},
     table::{metadata::TableMetadata, row_ops::generated},
 };
 use selection::Selection;
@@ -44,6 +45,8 @@ pub enum GridEvent {
     Follow(usize, usize),
     Selection(Vec<usize>),
     Sort(usize),
+    Filter(CellFilter),
+    CopyError(String),
 }
 
 type DraftRenderer = Box<dyn Fn(usize, &App) -> gpui::AnyElement>;
@@ -67,6 +70,7 @@ struct Rows {
     sort: Option<(usize, bool)>,
     changes: HashMap<usize, RowChange>,
     selection: Selection,
+    click: Option<(usize, usize, Modifiers)>,
 }
 
 impl Rows {
@@ -118,11 +122,16 @@ enum CopyKind {
     Cell,
     Row,
     Results,
+    Selected,
+    Values,
+    Inserts { skip_ids: bool },
 }
 
 pub struct Grid {
     table: Entity<TableState<Rows>>,
     search: Entity<InputState>,
+    engine: DatabaseEngine,
+    insert_table: Option<String>,
     editable: bool,
     disabled: bool,
     metadata: Option<TableMetadata>,
@@ -135,6 +144,7 @@ impl EventEmitter<GridEvent> for Grid {}
 impl Grid {
     pub fn new(
         data: Arc<QueryResults>,
+        engine: DatabaseEngine,
         editable: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -153,6 +163,7 @@ impl Grid {
                     widths: HashMap::new(),
                     sort: None,
                     selection: Selection::default(),
+                    click: None,
                 },
                 window,
                 cx,
@@ -176,6 +187,8 @@ impl Grid {
         Self {
             table,
             search,
+            engine,
+            insert_table: None,
             editable,
             disabled: false,
             metadata: None,
@@ -198,7 +211,13 @@ impl Grid {
         self.refilter(cx);
     }
 
-    pub fn set_metadata(&mut self, metadata: Option<TableMetadata>, cx: &mut Context<Self>) {
+    pub fn set_metadata(
+        &mut self,
+        insert_table: Option<String>,
+        metadata: Option<TableMetadata>,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_table = insert_table;
         self.metadata = metadata;
         self.table.update(cx, |table, cx| {
             table.delegate_mut().sortable = self.metadata.is_some();
@@ -346,6 +365,42 @@ impl Grid {
             (CopyKind::Results, _) => rows.tsv(&rows.visible),
             (CopyKind::Row, Some((r, _))) => rows.tsv(&[r]),
             (CopyKind::Cell, Some((r, c))) => rows.display(r, c).to_owned(),
+            (_, Some((r, c))) => {
+                let selected = if rows.selection.rows.contains(&r) {
+                    rows.visible
+                        .iter()
+                        .copied()
+                        .filter(|i| rows.selection.rows.contains(i))
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![r]
+                };
+                if selected.is_empty() {
+                    return;
+                }
+                if matches!(kind, CopyKind::Selected) {
+                    rows.tsv(&selected)
+                } else {
+                    let result = if selected.iter().any(|i| rows.changes.contains_key(i)) {
+                        Err("Apply or discard changes to selected rows before copying SQL.".into())
+                    } else if let CopyKind::Inserts { skip_ids } = kind {
+                        let (Some(name), Some(meta)) = (&self.insert_table, &self.metadata) else {
+                            return;
+                        };
+                        rows.data
+                            .sql_inserts(self.engine, name, meta, &selected, skip_ids)
+                    } else {
+                        rows.data.sql_values(self.engine, &selected, c)
+                    };
+                    match result {
+                        Ok(sql) => sql,
+                        Err(message) => {
+                            cx.emit(GridEvent::CopyError(message));
+                            return;
+                        }
+                    }
+                }
+            }
             _ => return,
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -411,17 +466,21 @@ mod tests {
             truncated_cells: vec![vec![false, true]],
             binary_columns: vec![false, false],
             json_columns: vec![false, false],
+            cell_kinds: Vec::new(),
             primary_key_columns: vec!["id".into()],
             row_keys: vec![vec![SqlValue::Int("1".into())]],
             row_versions: vec!["version".into()],
             affected_rows: 0,
             truncated: false,
         });
+        assert!(data.cell_filter(0, 1, FilterOp::Equal).is_none());
+        assert!(data.sql_values(DatabaseEngine::Sqlite, &[0], 1).is_err());
         let mut grid = None;
         let handle = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| Grid::new(data, true, window, cx));
+            let view = cx.new(|cx| Grid::new(data, DatabaseEngine::Sqlite, true, window, cx));
             view.update(cx, |view, cx| {
                 view.set_metadata(
+                    None,
                     Some(TableMetadata {
                         columns: vec![ColumnInfo {
                             name: "body".into(),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::components::{action_menu, choice_menu};
 use gpui_kit::component::button::{Button, ButtonVariants};
 
 impl TableDelegate for Rows {
@@ -127,6 +128,10 @@ impl TableDelegate for Rows {
         let follow_owner = self.owner.clone();
         div()
             .id(("cell", c))
+            // The table delivers selection after the click. Modifiers may already be released.
+            .on_click(cx.listener(move |table, event: &gpui::ClickEvent, _, _| {
+                table.delegate_mut().click = Some((r, c, event.modifiers()));
+            }))
             .size_full()
             .flex()
             .items_center()
@@ -173,9 +178,9 @@ impl TableDelegate for Rows {
                         })
                 }))
             })
-            .context_menu(move |menu, _, cx| {
+            .context_menu(move |menu, window, cx| {
                 if let Some(grid) = owner.upgrade() {
-                    return grid.read(cx).menu(menu, r, c, owner.clone(), cx);
+                    return Grid::menu(&grid, menu, r, c, window, cx);
                 }
                 menu
             })
@@ -185,6 +190,82 @@ impl TableDelegate for Rows {
 
 impl Grid {
     fn menu(
+        grid: &Entity<Self>,
+        mut menu: PopupMenu,
+        r: usize,
+        c: usize,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let owner = grid.downgrade();
+        let this = grid.read(cx);
+        let rows = this.table.read(cx).delegate();
+        let data = &rows.data;
+        let copy = CopyMenu {
+            grid: owner.clone(),
+            target: Some((r, c)),
+            selected: true,
+            inserts: this.insert_table.is_some(),
+        };
+        let multi = rows.selection.rows.contains(&r) && rows.selection.rows.len() > 1;
+        menu = copy
+            .rows(menu, multi)
+            .accessibility_label(format!("Actions for {}", data.columns[c]));
+        let filters = if this.metadata.is_some()
+            && !this.disabled
+            && rows.changes.is_empty()
+            && !this.pending_inserts
+        {
+            [
+                ("Equals", FilterOp::Equal),
+                ("Does not equal", FilterOp::NotEqual),
+                ("Contains", FilterOp::Contains),
+                ("Is NULL", FilterOp::IsNull),
+                ("Is not NULL", FilterOp::IsNotNull),
+            ]
+            .into_iter()
+            .filter_map(|(title, op)| data.cell_filter(r, c, op).map(|filter| (title, filter)))
+            .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if copy.inserts {
+            menu = menu.submenu_with_icon(
+                Some(IconName::FileCode.into()),
+                "Copy as SQL",
+                window,
+                cx,
+                move |menu, _, _| copy.sql(action_menu(menu)),
+            );
+        } else {
+            menu = copy.sql(menu);
+        }
+        menu = menu.separator();
+        if !filters.is_empty() {
+            let target = owner.clone();
+            menu = menu.submenu_with_icon(
+                Some(IconName::ListFilter.into()),
+                "Filter by value",
+                window,
+                cx,
+                move |menu, _, _| {
+                    let mut menu = action_menu(menu);
+                    for (title, filter) in &filters {
+                        let target = target.clone();
+                        let filter = filter.clone();
+                        menu = menu.item(PopupMenuItem::new(*title).on_click(move |_, _, cx| {
+                            let _ = target
+                                .update(cx, |_, cx| cx.emit(GridEvent::Filter(filter.clone())));
+                        }));
+                    }
+                    menu
+                },
+            );
+        }
+        grid.read(cx).row_menu(menu, r, c, owner, cx)
+    }
+
+    fn row_menu(
         &self,
         mut menu: PopupMenu,
         r: usize,
@@ -195,10 +276,10 @@ impl Grid {
         let rows = self.table.read(cx).delegate();
         let data = &rows.data;
         let name = &data.columns[c];
-        menu = copy_menu(menu, &owner, Some((r, c)), true).separator();
-        let item = |label: String, event: GridEvent, enabled: bool| {
+        let item = |label: String, icon: IconName, event: GridEvent, enabled: bool| {
             let grid = owner.clone();
             PopupMenuItem::new(label)
+                .icon(icon)
                 .disabled(!enabled || self.disabled)
                 .on_click(move |_, _, cx| {
                     let _ = grid.update(cx, |grid, cx| {
@@ -211,9 +292,43 @@ impl Grid {
         let keyed = row_identity(data, r);
         menu = menu.item(item(
             "View full value".into(),
+            IconName::Eye,
             GridEvent::Inspect(r, c),
             !data.binary_columns[c] && (!data.truncated_cells[r][c] || (self.editable && keyed)),
         ));
+        if self.editable
+            && let Some(meta) = &self.metadata
+        {
+            for (i, key) in meta
+                .foreign_keys
+                .iter()
+                .enumerate()
+                .filter(|(_, key)| key.columns.contains(name))
+            {
+                let can_follow = rows.changes.is_empty()
+                    && !self.pending_inserts
+                    && data.foreign_key_values.get(r).is_some_and(|values| {
+                        key.columns.iter().all(
+                            |k| matches!(values.get(k), Some(v) if !matches!(v,SqlValue::Null)),
+                        )
+                    });
+                menu = menu.item(item(
+                    format!("Follow {} → {}", key.name, key.referenced_table),
+                    IconName::ExternalLink,
+                    GridEvent::Follow(r, i),
+                    can_follow,
+                ));
+            }
+        }
+        let hide = owner.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Hide column")
+                .icon(IconName::EyeOff)
+                .disabled(rows.columns.len() <= 1 || self.disabled)
+                .on_click(move |_, _, cx| {
+                    let _ = hide.update(cx, |g, cx| g.layout(Some(c), cx));
+                }),
+        );
         if self.editable {
             let change = rows.changes.get(&r);
             let deleted = change.is_some_and(|x| x.delete);
@@ -234,102 +349,126 @@ impl Grid {
                 )
             });
             menu = menu
+                .separator()
+                .item(item(
+                    "Edit cell".into(),
+                    IconName::Pencil,
+                    GridEvent::Edit(r, c),
+                    edit,
+                ))
+                .when(col.is_some_and(|c| c.nullable), |menu| {
+                    menu.item(item(
+                        "Set NULL".into(),
+                        IconName::CircleSlash,
+                        GridEvent::SetNull(r, c),
+                        edit && rows.value(r, c).is_some(),
+                    ))
+                })
+                .when(text, |menu| {
+                    menu.item(item(
+                        "Set empty string".into(),
+                        IconName::Quote,
+                        GridEvent::SetEmpty(r, c),
+                        edit && rows.value(r, c) != Some(""),
+                    ))
+                })
+                .when(
+                    change.is_some_and(|ch| ch.updates.iter().any(|u| u.column == *name)),
+                    |menu| {
+                        menu.item(item(
+                            "Revert cell change".into(),
+                            IconName::Undo,
+                            GridEvent::Revert(r, c),
+                            self.edit_identity(r, c, cx),
+                        ))
+                    },
+                )
+                .separator()
                 .item(item(
                     "Duplicate row".into(),
+                    IconName::CopyPlus,
                     GridEvent::Duplicate(r),
                     keyed && !deleted,
                 ))
-                .item(item("Edit cell".into(), GridEvent::Edit(r, c), edit))
-                .item(item(
-                    "Set NULL".into(),
-                    GridEvent::SetNull(r, c),
-                    edit && rows.value(r, c).is_some() && col.is_some_and(|c| c.nullable),
-                ))
-                .item(item(
-                    "Set empty string".into(),
-                    GridEvent::SetEmpty(r, c),
-                    edit && text && rows.value(r, c) != Some(""),
-                ))
-                .item(item(
-                    "Revert cell change".into(),
-                    GridEvent::Revert(r, c),
-                    self.edit_identity(r, c, cx)
-                        && change.is_some_and(|ch| ch.updates.iter().any(|u| u.column == *name)),
-                ))
-                .item(item(
-                    if deleted {
-                        "Undo row deletion"
-                    } else {
-                        "Stage row deletion"
-                    }
-                    .into(),
-                    GridEvent::ToggleDelete(r),
-                    keyed,
-                ));
-            if let Some(meta) = &self.metadata {
-                for (i, key) in meta
-                    .foreign_keys
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, key)| key.columns.contains(name))
-                {
-                    let can_follow = rows.changes.is_empty()
-                        && !self.pending_inserts
-                        && data.foreign_key_values.get(r).is_some_and(|values| {
-                            key.columns.iter().all(
-                                |k| matches!(values.get(k), Some(v) if !matches!(v,SqlValue::Null)),
-                            )
-                        });
-                    menu = menu.item(item(
-                        format!("Follow {} → {}", key.name, key.referenced_table),
-                        GridEvent::Follow(r, i),
-                        can_follow,
-                    ));
-                }
-            }
+                .item(if deleted {
+                    item(
+                        "Undo row deletion".into(),
+                        IconName::Undo,
+                        GridEvent::ToggleDelete(r),
+                        keyed,
+                    )
+                } else {
+                    item(
+                        "Stage row deletion".into(),
+                        IconName::Trash,
+                        GridEvent::ToggleDelete(r),
+                        keyed,
+                    )
+                    .danger()
+                });
         }
-        menu.item(
-            PopupMenuItem::new("Hide column")
-                .disabled(rows.columns.len() <= 1 || self.disabled)
-                .on_click(move |_, _, cx| {
-                    let _ = owner.update(cx, |g, cx| g.layout(Some(c), cx));
-                }),
-        )
+        menu
     }
 }
 
-fn copy_menu(
-    mut menu: PopupMenu,
-    owner: &WeakEntity<Grid>,
+struct CopyMenu {
+    grid: WeakEntity<Grid>,
     target: Option<(usize, usize)>,
     selected: bool,
-) -> PopupMenu {
-    for (title, kind) in [
-        ("Copy cell", CopyKind::Cell),
-        ("Copy row", CopyKind::Row),
-        ("Copy results", CopyKind::Results),
-    ] {
-        let grid = owner.clone();
-        menu = menu.item(
-            PopupMenuItem::new(title)
-                .disabled(!selected && !matches!(kind, CopyKind::Results))
-                .on_click(move |_, _, cx| {
-                    let _ = grid.update(cx, |grid, cx| grid.copy(kind, target, cx));
-                }),
-        );
+    inserts: bool,
+}
+
+impl CopyMenu {
+    fn item(&self, kind: CopyKind) -> PopupMenuItem {
+        let (title, icon) = match kind {
+            CopyKind::Cell => ("Copy cell", IconName::Copy),
+            CopyKind::Row => ("Copy row", IconName::Rows2),
+            CopyKind::Selected => ("Copy selected rows with headers", IconName::Rows3),
+            CopyKind::Results => ("Copy visible results", IconName::Table2),
+            CopyKind::Values => ("Copy column values as SQL", IconName::Columns3),
+            CopyKind::Inserts { skip_ids: false } => ("Copy as INSERT", IconName::FileCode),
+            CopyKind::Inserts { skip_ids: true } => {
+                ("Copy as INSERT without automatic IDs", IconName::FileCode)
+            }
+        };
+        let grid = self.grid.clone();
+        let target = self.target;
+        PopupMenuItem::new(title)
+            .icon(icon)
+            .disabled(!self.selected && !matches!(kind, CopyKind::Results))
+            .on_click(move |_, _, cx| {
+                let _ = grid.update(cx, |grid, cx| grid.copy(kind, target, cx));
+            })
     }
-    menu
+
+    fn rows(&self, menu: PopupMenu, include_selection: bool) -> PopupMenu {
+        action_menu(menu)
+            .item(self.item(CopyKind::Cell))
+            .item(self.item(CopyKind::Row))
+            .when(include_selection, |menu| {
+                menu.item(self.item(CopyKind::Selected))
+            })
+            .item(self.item(CopyKind::Results))
+    }
+
+    fn sql(&self, menu: PopupMenu) -> PopupMenu {
+        menu.item(self.item(CopyKind::Values))
+            .when(self.inserts, |menu| {
+                menu.item(self.item(CopyKind::Inserts { skip_ids: false }))
+                    .item(self.item(CopyKind::Inserts { skip_ids: true }))
+            })
+    }
 }
 
 impl Grid {
     // Editable tables place these controls alongside the WHERE expression.
     pub fn tools(&self, grid: WeakEntity<Self>, cx: &App) -> gpui::Div {
         let rows = self.table.read(cx).delegate();
-        let selected = rows.selection.cell.is_some();
         let owner = grid.clone();
         let columns = action_icon("columns", "Choose visible columns", IconName::Columns3)
             .disabled(self.disabled)
-            .dropdown_menu(move |mut menu, _, cx| {
+            .dropdown_menu(move |menu, _, cx| {
+                let mut menu = choice_menu(menu).accessibility_label("Visible columns");
                 let Some(entity) = owner.upgrade() else {
                     return menu;
                 };
@@ -347,12 +486,20 @@ impl Grid {
                     );
                 }
                 let grid = owner.clone();
-                menu.item(
-                    PopupMenuItem::new("Reset layout").on_click(move |_, _, cx| {
-                        let _ = grid.update(cx, |g, cx| g.layout(None, cx));
-                    }),
+                menu.separator().item(
+                    PopupMenuItem::new("Reset layout")
+                        .icon(IconName::RotateCcw)
+                        .on_click(move |_, _, cx| {
+                            let _ = grid.update(cx, |g, cx| g.layout(None, cx));
+                        }),
                 )
             });
+        let options = CopyMenu {
+            grid,
+            target: None,
+            selected: rows.selection.cell.is_some(),
+            inserts: self.insert_table.is_some(),
+        };
         let copy = action_icon(
             "copy-menu",
             "Copy",
@@ -362,7 +509,10 @@ impl Grid {
                 IconName::Copy
             },
         )
-        .dropdown_menu(move |menu, _, _| copy_menu(menu, &grid, None, selected));
+        .dropdown_menu(move |menu, _, _| {
+            let menu = options.rows(menu, true).accessibility_label("Copy");
+            options.sql(menu.separator())
+        });
         let total = rows.data.rows.len();
         let count = rows.visible.len();
         h_flex()

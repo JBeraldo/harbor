@@ -88,8 +88,7 @@ async fn mount_table(
     (handle.into(), view)
 }
 
-#[gpui_kit::test]
-async fn sqlite_browses_sorts_and_applies_inline_edits(cx: &mut TestAppContext) {
+async fn sqlite_items(cx: &mut TestAppContext) -> (gpui::AnyWindowHandle, Entity<TableView>) {
     use harbor_core::profiles::{ConnectionProfile, ProfileStore};
     let dir = tempfile::tempdir().unwrap();
     let store = ProfileStore::new(dir.path().join("profiles.json"));
@@ -112,7 +111,146 @@ async fn sqlite_browses_sorts_and_applies_inline_edits(cx: &mut TestAppContext) 
         info: Arc::new(info),
         session,
     };
-    let (handle, view) = mount_table(cx, connection, "items".into()).await;
+    mount_table(cx, connection, "items".into()).await
+}
+
+#[gpui_kit::test]
+async fn sqlite_copies_selected_rows_and_filters_by_cell(cx: &mut TestAppContext) {
+    let (handle, view) = sqlite_items(cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("table-cell", 1usize), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(view.read(cx).selected, [0]);
+        window.click_with_modifiers(
+            ("table-cell", (1u64 << 32) | 1),
+            gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            cx,
+        );
+    })
+    .unwrap();
+    for (label, expected) in [
+        ("Copy selected rows with headers", "id\tname\n1\tb\n2\ta"),
+        ("Copy column values as SQL", "'b', 'a'"),
+        (
+            "Copy as INSERT",
+            concat!(
+                "INSERT INTO \"items\" (\"id\", \"name\") VALUES (1, 'b');\n",
+                "INSERT INTO \"items\" (\"id\", \"name\") VALUES (2, 'a');"
+            ),
+        ),
+        (
+            "Copy as INSERT without automatic IDs",
+            concat!(
+                "INSERT INTO \"items\" (\"name\") VALUES ('b');\n",
+                "INSERT INTO \"items\" (\"name\") VALUES ('a');"
+            ),
+        ),
+    ] {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("copy-menu", cx);
+            w.render_frame(cx);
+            let mut menu = w.within("popup-menu");
+            let command = menu.find_by_label(label);
+            menu.click(command.path().last().unwrap().clone(), cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+            assert_eq!(text, expected);
+        });
+    }
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.right_click(("table-cell", (1u64 << 32) | 1), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let mut menu = w.within("popup-menu");
+        let filter = menu.find_by_label("Filter by value");
+        menu.hover(filter.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.within("submenu").click(0usize, cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+        !view.read(cx).busy()
+    })
+    .await;
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).data.as_ref().unwrap().rows, [["2", "a"]]);
+        w.click(("remove-cell-filter", 0usize), cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+        !view.read(cx).busy()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).data.as_ref().unwrap().rows.len(), 2);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn sqlite_cell_menu_copies_the_target_and_can_undo_staged_deletion(cx: &mut TestAppContext) {
+    let (handle, view) = sqlite_items(cx).await;
+    let open_menu = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.right_click(("table-cell", (1u64 << 32) | 1), cx);
+        })
+        .unwrap();
+    };
+    open_menu(cx);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let mut menu = w.within("popup-menu");
+        let sql = menu.find_by_label("Copy as SQL");
+        menu.hover(sql.path().last().unwrap().clone(), cx);
+        w.press("enter", cx);
+        w.press("enter", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("'a'")
+        );
+    })
+    .unwrap();
+    for (label, dirty) in [("Stage row deletion", true), ("Undo row deletion", false)] {
+        open_menu(cx);
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let mut menu = w.within("popup-menu");
+            let command = menu.find_by_label(label);
+            assert!(command.visible());
+            menu.click(command.path().last().unwrap().clone(), cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let table = view.read(cx);
+            assert_eq!(table.dirty(), dirty);
+            assert_eq!(table.data.as_ref().unwrap().rows.len(), 2);
+        });
+    }
+}
+
+#[gpui_kit::test]
+async fn sqlite_browses_sorts_and_applies_inline_edits(cx: &mut TestAppContext) {
+    let (handle, view) = sqlite_items(cx).await;
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(view.read(cx).error.is_empty(), "{}", view.read(cx).error);
@@ -509,7 +647,9 @@ async fn filters_and_menus_restore_the_grid_after_cancelling_an_insert(cx: &mut 
         assert!(w.try_find(("table-cell", 1usize)).is_none());
         w.click("columns", cx);
         w.render_frame(cx);
-        w.within("popup-menu").click(2usize, cx);
+        let mut menu = w.within("popup-menu");
+        let reset = menu.find_by_label("Reset layout");
+        menu.click(reset.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.update_window(handle, |_, w, cx| {

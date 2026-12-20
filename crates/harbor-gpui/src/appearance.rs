@@ -110,6 +110,12 @@ fn apply(mode: ThemeMode, cx: &mut App) {
         c.status_bar = c.title_bar;
         c.tab_bar = c.sidebar;
         c.tab_active = pair(0xffffff, 0x57565f).opacity(0.68);
+        // Dialogs, menus and the searchable object picker share a raised surface.
+        c.popover = pair(0xffffff, 0x292a32);
+        c.popover_foreground = c.foreground;
+        c.overlay = pair(0x172436, 0x090b12).opacity(if mode.is_dark() { 0.46 } else { 0.23 });
+        c.accent = pair(0xddebf7, 0x384e62);
+        c.accent_foreground = pair(0x193e5c, 0xf3f8ff);
         c.list_hover = c.foreground.opacity(0.07);
         c.list_active = pair(0xdce9f2, 0x303e49);
         c.primary = pair(0x476d8c, 0x476d8c);

@@ -1,5 +1,7 @@
 # Harbor feature gap map
 
+> Historical review from December 13, 2026. The table and priorities below describe that snapshot and are not a current roadmap. Harbor has since added transaction controls, production and read-only profiles, alias completion, streaming exports, JSON and SQL exports, and database backup and restore. See the [workspace guide](guide/workspace.md) for current behavior.
+
 December 13, 2026 · MySQL and MariaDB desktop workflows
 
 This review covers the current working tree, including in-progress explorer and packaging changes. It compares source behavior with published product documentation. The repository had no open GitHub issues when checked. Priorities reflect potential data loss, frequency of use and implementation scope. They have not been validated through usability studies or live database testing.
@@ -31,14 +33,14 @@ Effort is relative. Small changes use existing UI state, medium changes need new
 
 - **Result export.** Explain the difference between preview rows and exportable rows next to the action. If the full file is unavailable, show why immediately. Never silently rerun a batch to export it. [Beekeeper documents separate query, filtered table and row exports](https://docs.beekeeperstudio.io/user_guide/data-export/).
 - **Feature discovery.** Add a short walkthrough for following a foreign key, opening a diagram and reviewing generated DDL once the explorer work ships. Include a worked example showing what Discard can undo.
-- **Saved query migration.** Offer a one-time export of legacy saved queries to SQL files. Preview filenames, handle collisions and leave the original file intact. The README currently requires manual copying.
+- **Saved query migration.** Offer a one-time export of legacy saved queries to SQL files. Preview filenames, handle collisions and leave the original file intact. The [workspace guide](guide/workspace.md) describes manual copying.
 - **Distribution.** Publish signed and notarized macOS builds and document Linux Wayland requirements alongside downloads. Verify installation on a clean machine before advertising support.
 
 Keep backup and restore separate from row export in the UI. [MySQL Workbench distinguishes table transfer, SQL dumps and result export](https://dev.mysql.com/doc/workbench/en/wb-admin-export-import.html). Test restore against disposable MySQL and MariaDB databases before calling a dump recoverable.
 
 ## Source trail
 
-- [Session boundaries, migration and packaging](../README.md) and [profile fields](../crates/harbor-core/src/profiles.rs)
+- [Session controls and migration](guide/workspace.md), [packaging](development/building.md) and [profile fields](../crates/harbor-core/src/profiles.rs)
 - [Completion lookup](../crates/harbor-gpui/src/console/sql.rs), [query export](../crates/harbor-gpui/src/console/output.rs) and [export button](../crates/harbor-gpui/src/console/view.rs)
 - [Table transfer](../crates/harbor-gpui/src/tables/transfer.rs), [grid navigation](../crates/harbor-gpui/src/grid/view.rs) and [change review](../crates/harbor-gpui/src/tables/changes/view.rs)
 - [Diagram](../crates/harbor-gpui/src/explorer/diagram.rs), [object actions](../crates/harbor-gpui/src/explorer/actions.rs) and [ALTER operations](../crates/harbor-gpui/src/explorer/alter.rs)

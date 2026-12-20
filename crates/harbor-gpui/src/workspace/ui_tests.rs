@@ -109,6 +109,207 @@ fn offline_writing_focuses_the_editor_and_preserves_sql_when_hiding_sidebar(
 }
 
 #[gpui_kit::test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn new_window_keeps_its_title_bar_while_connections_is_open(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(false, window, cx));
+        Root::new(view, window, cx)
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        let strip = window.find("modal-window-drag").bounds();
+        assert_eq!(
+            strip.size.height,
+            window.find("workspace-title").bounds().size.height
+        );
+        // The lower part of the toolbar is below GPUI's default title strip.
+        window.click_at(
+            "modal-window-drag",
+            gpui::point(
+                strip.size.width - gpui::px(8.),
+                strip.size.height - gpui::px(8.),
+            ),
+            cx,
+        );
+        assert!(gpui::component::GlobalState::is_text_selection_suppressed(
+            cx
+        ));
+        assert!(window.has_active_dialog(cx));
+        window.close_all_dialogs(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("modal-window-drag").is_none());
+        assert!(window.find("workspace-title").visible());
+        crate::settings::open(window, cx);
+        window.render_frame(cx);
+        window.click_at(
+            "modal-window-drag",
+            gpui::point(gpui::px(70.), gpui::px(46.)),
+            cx,
+        );
+        assert!(
+            window.has_active_dialog(cx),
+            "pressing the exposed toolbar dismissed Settings"
+        );
+        let header = window.find("dialog-handle").bounds().center();
+        window.drag(header, gpui::point(header.x, gpui::px(24.)), cx);
+        let top = window.find("dialog-handle").bounds().center();
+        assert!(top.y < strip.bottom());
+        window.drag(top, header, cx);
+        assert!(window.find("dialog-handle").bounds().center().y > strip.bottom());
+    })
+    .unwrap();
+}
+
+// GPUI's test platform implements start_window_move with unimplemented!().
+// Match GPUI Kit's TitleBar test to check dispatch up to that platform boundary.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[gpui_kit::test]
+#[should_panic(expected = "not implemented")]
+fn moving_from_toolbar_edge_reaches_platform_move(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(false, window, cx));
+        Root::new(view, window, cx)
+    });
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let strip = w.find("modal-window-drag").bounds();
+        let start = gpui::point(strip.center().x, strip.bottom() - gpui::px(1.));
+        w.drag(start, start + gpui::point(gpui::px(0.), gpui::px(120.)), cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn close_commands_respect_unsaved_connection_changes(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestAppContextExt;
+    cx.update(crate::init);
+    let mut workspace = None;
+    let handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(false, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.wait_for(handle.into(), std::time::Duration::from_secs(5), |w, _| {
+        w.try_find("new-profile")
+            .is_some_and(|b| b.disabled() != Some(true))
+    })
+    .await;
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("new-profile", cx);
+        w.render_frame(cx);
+        w.click("backend-sqlite", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("browse-sqlite").is_some());
+        workspace.update(cx, |this, cx| {
+            this.handle(Event::OpenSettings, w, cx);
+            this.handle(Event::CloseActiveTab, w, cx);
+        });
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(workspace.read(cx).tabs.len(), 1);
+        assert!(w.find("keep").visible());
+        w.click("keep", cx);
+        workspace.update(cx, |this, cx| this.handle(Event::CloseWindow, w, cx));
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("keep").visible());
+        w.click("confirm", cx);
+        assert!(!w.has_active_dialog(cx));
+        assert_eq!(workspace.read(cx).tabs.len(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn workspace_menu_opens_settings_by_keyboard_when_offline(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut workspace = None;
+    let handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(false, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.close_all_dialogs(cx);
+        window.render_frame(cx);
+        window.click("welcome-write", cx);
+        window.render_frame(cx);
+        window.click("more-files", cx);
+        window.render_frame(cx);
+        let popup = window.find("popup-menu").bounds();
+        assert!(popup.right() <= window.viewport_size().width);
+        let quick_open = window.within("popup-menu").find(0usize);
+        assert_eq!(quick_open.disabled(), Some(true));
+        window.press("up", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        assert_eq!(window.find("dialog-handle").label(), Some("Settings"));
+        assert!(window.try_find("popup-menu").is_none());
+        window.press("escape", cx);
+    })
+    .unwrap();
+    let workspace = workspace.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        window.input("SELECT 2", cx);
+        let Tab::Sql { view, .. } = workspace.read(cx).active_tab().unwrap() else {
+            panic!("expected SQL console")
+        };
+        assert_eq!(view.read(cx).editor.read(cx).value().as_ref(), "SELECT 2");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn tab_menu_disables_empty_sides_and_closes_only_its_target(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut workspace = None;
+    let handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(false, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    let active = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.close_all_dialogs(cx);
+            window.render_frame(cx);
+            let first = gpui::SharedString::from(format!("tab-{}", workspace.read(cx).active));
+            window.click("workspace-new-console", cx);
+            window.right_click(first, cx);
+            workspace.read(cx).active.clone()
+        })
+        .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let menu = window.within("popup-menu");
+        assert_eq!(menu.find(2usize).disabled(), Some(true));
+        assert_ne!(menu.find(3usize).disabled(), Some(true));
+        window.press("down", cx);
+        window.press("enter", cx);
+        assert_eq!(workspace.read(cx).tabs.len(), 1);
+        assert_eq!(workspace.read(cx).active, active);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn tabs_open_after_active_and_can_be_dragged(cx: &mut TestAppContext) {
     cx.update(crate::init);
     let mut workspace = None;
@@ -660,4 +861,152 @@ async fn postgres_explorer_opens_tables_and_views_in_the_grid(cx: &mut TestAppCo
         .execute(&format!(r#"DROP SCHEMA "{schema}" CASCADE"#))
         .unwrap();
     assert!(cleanup.batch.error.is_none());
+}
+
+async fn sqlite_workspace(
+    cx: &mut TestAppContext,
+) -> (gpui::AnyWindowHandle, Entity<Workspace>, gpui::SharedString) {
+    use gpui_kit::test::TestAppContextExt;
+    use harbor_core::{
+        profiles::{ConnectionProfile, ProfileStore},
+        session::DatabaseSession,
+    };
+    use std::{sync::Arc, time::Duration};
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::new(dir.path().join("profiles.json"));
+    store
+        .save_profile(
+            ConnectionProfile::sqlite("local".into(), "Local".into(), ":memory:".into()),
+            None,
+            false,
+        )
+        .unwrap();
+    let (session, info) = DatabaseSession::connect(&store, "local", None).unwrap();
+    let session = Arc::new(session);
+    let setup = session
+        .begin_query("setup".into())
+        .unwrap()
+        .execute(concat!(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY); ",
+            "CREATE VIEW order_items AS SELECT * FROM items;"
+        ))
+        .unwrap();
+    assert!(setup.batch.error.is_none());
+    let connection = Connection {
+        profile_id: "local".into(),
+        database: info.selected_database.clone(),
+        info: Arc::new(info),
+        session,
+    };
+    cx.update(crate::init);
+    let mut workspace = None;
+    let handle = cx.add_window(|w, cx| {
+        let view = cx.new(|cx| Workspace::new(false, w, cx));
+        workspace = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.close_all_dialogs(cx);
+        workspace
+            .read(cx)
+            .explorer
+            .clone()
+            .update(cx, |e, cx| e.connected(connection, cx));
+    })
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    let id = gpui::SharedString::from(format!("table:{:?}", ("main", "items")));
+    cx.wait_for(handle.into(), timeout, |w, _| {
+        w.try_find(id.clone()).is_some()
+    })
+    .await;
+    (handle.into(), workspace, id)
+}
+
+#[gpui_kit::test]
+async fn alter_from_explorer_restores_focus_and_validates_edits(cx: &mut TestAppContext) {
+    use gpui_kit::test::{TestAppContextExt, TestQueryExt};
+    let (handle, _, id) = sqlite_workspace(cx).await;
+    let previous = cx
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(id.clone(), cx);
+            let previous = w.focused(cx).unwrap();
+            w.right_click(id, cx);
+            previous
+        })
+        .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let mut menu = w.within("popup-menu");
+        let command = menu.find_by_label("Alter table…");
+        menu.click(command.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, std::time::Duration::from_secs(5), |w, _| {
+        w.try_find_by_label("Name").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("alter-review").disabled(), Some(true));
+        let field = w.find_by_label("Name");
+        w.within("surface")
+            .click(field.path().last().unwrap().clone(), cx);
+        w.input("2", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_ne!(w.find("alter-review").disabled(), Some(true));
+        w.press("escape", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(!w.has_active_dialog(cx));
+        assert!(previous.is_focused(w));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn quick_open_selects_a_qualified_view_by_keyboard(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestAppContextExt;
+    let (handle, workspace, id) = sqlite_workspace(cx).await;
+    let timeout = std::time::Duration::from_secs(5);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(id, cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-p"
+            } else {
+                "ctrl-p"
+            },
+            cx,
+        );
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.has_active_dialog(cx));
+        w.input("main.orditm", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, timeout, |_, cx| {
+        matches!(
+            workspace.read(cx).active_tab(),
+            Some(Tab::Table { view, .. })
+                if view.read(cx).spec().view && view.read(cx).spec().table == "order_items"
+        )
+    })
+    .await;
 }

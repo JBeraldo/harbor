@@ -40,7 +40,7 @@ cargo test --locked -p harbor-gpui
 
 The crate manifest enables `test-support` for tests. Test logic that runs independently of the UI in `harbor-core`. Use GPUI tests for focus, events, keyboard input, and other interactions.
 
-With Docker running, use `scripts/test-gpui-databases.sh` to exercise the SQL console and table change review against disposable MySQL and MariaDB instances. Manually verify visual and accessibility changes on each relevant platform. See the [desktop app README](../../crates/harbor-gpui/README.md) and [testing guide](https://gpui-kit.com/docs/test/).
+With Docker running, use `scripts/test-gpui-databases.sh` to exercise database integration against disposable MySQL, MariaDB and PostgreSQL instances. Manually verify visual and accessibility changes on each relevant platform. See the [desktop app README](../../crates/harbor-gpui/README.md) and [testing guide](https://gpui-kit.com/docs/test/).
 
 ## Review checklist
 

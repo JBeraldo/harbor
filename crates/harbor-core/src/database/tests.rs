@@ -298,6 +298,7 @@ fn indexed_cursor_preserves_composite_keys_filters_and_page_boundaries() {
             page_size: 2,
             offset,
             equality_filters: &filter,
+            cell_filters: &[],
             cursor,
         };
         let (first, cursor) = read_table_page(&mut conn, &metadata, page(0, None)).unwrap();
@@ -309,6 +310,25 @@ fn indexed_cursor_preserves_composite_keys_filters_and_page_boundaries() {
                 .collect::<Vec<_>>(),
             ["a'", "Áb"]
         );
+        let engine = crate::connection::DatabaseEngine::MySql;
+        assert_eq!(
+            first.sql_values(engine, &[0], 0).unwrap(),
+            tenant.to_string()
+        );
+        assert!(
+            first
+                .sql_inserts(engine, &table, &metadata, &[0], false)
+                .unwrap()
+                .contains("'a'''")
+        );
+        let cells = [
+            first.cell_filter(0, 1, FilterOp::Equal).unwrap(),
+            first.cell_filter(0, 2, FilterOp::Contains).unwrap(),
+        ];
+        let mut filtered = page(0, None);
+        filtered.cell_filters = &cells;
+        let (one, _) = read_table_page(&mut conn, &metadata, filtered).unwrap();
+        assert_eq!(one.rows, first.rows[..1]);
         let cursor = cursor.expect("indexed composite key should produce a cursor");
         let (second, cursor) =
             read_table_page(&mut conn, &metadata, page(999_999, Some(&cursor))).unwrap();

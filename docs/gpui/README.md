@@ -4,6 +4,8 @@ These guides cover the native desktop interface in [`crates/harbor-gpui`](../../
 
 - [GPUI fundamentals](GPUI.md) covers entities, rendering, input, and tasks.
 - [Using GPUI Kit in Harbor](GPUI-KIT.md) covers startup, components, data, accessibility, and testing.
+- [Dialogs and menus](dialogs-and-menus.md) explains window movement, menu organization, focus recovery and the design review.
+- [Building dialogs and menus](building-dialogs-and-menus.md) provides implementation patterns and a review checklist for future controls.
 
 ## Version compatibility
 

@@ -47,6 +47,8 @@ pub struct TableSpec {
     pub sort_descending: bool,
     pub page_size: usize,
     #[serde(skip)]
+    pub cell_filters: Vec<harbor_core::database::CellFilter>,
+    #[serde(skip)]
     pub equality_filters: Vec<EqualityFilter>,
 }
 
@@ -76,6 +78,7 @@ impl Default for TableSpec {
             sort_descending: false,
             page_size: 100,
             equality_filters: Vec::new(),
+            cell_filters: Vec::new(),
         }
     }
 }

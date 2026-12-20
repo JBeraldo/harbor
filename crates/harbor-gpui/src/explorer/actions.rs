@@ -15,6 +15,21 @@ pub(super) enum Object {
 }
 
 impl Object {
+    pub(super) fn kind_and_name(&self) -> (&'static str, &str) {
+        match self {
+            Self::Database(name) => ("database", name),
+            Self::Table(_, name) => ("table", name),
+            Self::View(_, name) => ("view", name),
+            Self::Trigger(_, name) => ("trigger", name),
+            Self::Function(_, name) => ("function", name),
+            Self::Procedure(_, name) => ("procedure", name),
+            Self::Event(_, name) => ("event", name),
+            Self::Column(_, _, name) => ("column", name),
+            Self::Index(_, _, name) => ("index", name),
+            Self::Constraint(_, _, name, _) => ("constraint", name),
+        }
+    }
+
     fn database(&self) -> &str {
         match self {
             Self::Database(db)
@@ -90,12 +105,23 @@ impl Object {
 }
 
 pub(super) fn menu(
-    mut menu: PopupMenu,
+    menu: PopupMenu,
     owner: &WeakEntity<Explorer>,
     object: Object,
     busy: bool,
     engine: Option<DatabaseEngine>,
 ) -> PopupMenu {
+    let (kind, name) = object.kind_and_name();
+    let name = name.to_owned();
+    let mut menu = action_menu(menu)
+        .accessibility_label(format!("Actions for {kind} {name}"))
+        .item(
+            PopupMenuItem::new(format!("Copy {kind} name"))
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(name.clone()));
+                }),
+        );
     let Some(engine) = engine else {
         return menu;
     };
@@ -103,37 +129,48 @@ pub(super) fn menu(
         || (!engine.is_mysql_family() && matches!(object, Object::Table(..) | Object::Column(..)))
     {
         let target = object.clone();
-        menu = menu.item(
-            item(owner, "Alter…", move |this, window, cx| {
-                alter::open(this, target.clone(), engine, window, cx)
-            })
+        menu = menu.separator().item(
+            item(
+                owner,
+                format!("Alter {kind}…"),
+                IconName::Pencil,
+                move |this, window, cx| alter::open(this, target.clone(), engine, window, cx),
+            )
             .disabled(busy),
         );
     }
+    let Some(drop_sql) = object.drop_sql(engine) else {
+        return menu;
+    };
+    menu = menu.separator();
     if let Object::Table(db, table) = &object {
         let (label, command) = if engine == DatabaseEngine::Sqlite {
             ("Delete all rows…", "DELETE FROM")
         } else {
-            ("Truncate…", "TRUNCATE TABLE")
+            ("Truncate table…", "TRUNCATE TABLE")
         };
         let sql = format!("{command} {};", engine.qualified_name(db, table));
         let target = object.clone();
         menu = menu.item(
-            item(owner, label, move |this, window, cx| {
+            item(owner, label, IconName::Eraser, move |this, window, cx| {
                 this.confirm_action(target.clone(), sql.clone(), window, cx)
             })
+            .danger()
             .disabled(busy),
         );
     }
-    if let Some(sql) = object.drop_sql(engine) {
-        menu = menu.item(
-            item(owner, "Drop…", move |this, window, cx| {
-                this.confirm_action(object.clone(), sql.clone(), window, cx)
-            })
-            .disabled(busy),
-        );
-    }
-    menu
+    menu.item(
+        item(
+            owner,
+            format!("Drop {kind}…"),
+            IconName::Trash,
+            move |this, window, cx| {
+                this.confirm_action(object.clone(), drop_sql.clone(), window, cx)
+            },
+        )
+        .danger()
+        .disabled(busy),
+    )
 }
 
 impl Explorer {
@@ -263,6 +300,43 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    fn locked_object_menu_can_copy_the_name_but_cannot_modify_data(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::{base::Root, test::TestWindowExt};
+        cx.update(crate::init);
+        let handle = cx.add_window(|window, cx| {
+            let explorer = cx.new(|cx| Explorer::new(window, cx));
+            explorer.update(cx, |explorer, _| explorer.skip_startup());
+            let popup = PopupMenu::build(window, cx, |popup, _, _| {
+                menu(
+                    popup,
+                    &explorer.downgrade(),
+                    Object::Table("main".into(), "order items".into()),
+                    true,
+                    Some(DatabaseEngine::Sqlite),
+                )
+            });
+            Root::new(popup, window, cx)
+        });
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let mut menu = w.within("popup-menu");
+            for label in ["Alter table…", "Delete all rows…", "Drop table…"] {
+                assert_eq!(menu.find_by_label(label).disabled(), Some(true));
+            }
+            let copy = menu.find_by_label("Copy table name");
+            menu.click(copy.path().last().unwrap().clone(), cx);
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("order items")
+            );
+        })
+        .unwrap();
+    }
+
     #[test]
     fn statements_quote_identifiers_and_use_constraint_type() {
         assert_eq!(

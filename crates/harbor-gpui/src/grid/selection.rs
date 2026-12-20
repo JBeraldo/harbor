@@ -95,20 +95,23 @@ impl Grid {
             }
             return;
         }
-        let selected = self.table.update(cx, |table, cx| {
+        let (selected, modifiers) = self.table.update(cx, |table, cx| {
             let rows = table.delegate_mut();
+            let modifiers = rows
+                .click
+                .take()
+                .filter(|&(row, col, _)| !right && row == r && col == c)
+                .map_or_else(|| window.modifiers(), |(_, _, mods)| mods);
             if right && rows.selection.rows.contains(&r) {
                 rows.selection.cell = Some((r, c));
             } else {
-                rows.selection
-                    .select(r, c, &rows.visible, window.modifiers());
+                rows.selection.select(r, c, &rows.visible, modifiers);
             }
             cx.notify();
-            rows.selection.rows.iter().copied().collect()
+            (rows.selection.rows.iter().copied().collect(), modifiers)
         });
         self.copied = None;
         cx.emit(GridEvent::Selection(selected));
-        let modifiers = window.modifiers();
         if !right && !modifiers.control && !modifiers.platform && !modifiers.shift {
             cx.emit(GridEvent::Select(r, c));
         }

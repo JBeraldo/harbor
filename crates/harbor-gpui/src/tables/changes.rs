@@ -576,7 +576,10 @@ impl TableView {
                         .xsmall()
                         .icon(Icon::new(IconName::ChevronDown).xsmall())
                         .tooltip("Value, default or NULL")
-                        .dropdown_menu(move |mut menu, _, _| {
+                        .accessibility_label(format!("Value mode for {name}"))
+                        .dropdown_menu(move |menu, _, _| {
+                            let mut menu = crate::components::choice_menu(menu)
+                                .accessibility_label("Value mode");
                             for mode in modes.iter().copied() {
                                 let owner = owner.clone();
                                 menu = menu.item(

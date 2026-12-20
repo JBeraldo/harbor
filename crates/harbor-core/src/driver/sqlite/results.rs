@@ -183,6 +183,7 @@ fn collect(
             continue;
         }
         let mut cost = PREVIEW_ROW_OVERHEAD;
+        let mut kinds = Vec::with_capacity(width);
         let mut values = Vec::with_capacity(width);
         let mut nulls = Vec::with_capacity(width);
         let mut truncated = Vec::with_capacity(width);
@@ -205,7 +206,17 @@ fn collect(
                     )
                 }
             };
-            cost += size_of::<String>() + text.capacity() + 2;
+            use crate::database::CellKind;
+            kinds.push(match value {
+                ValueRef::Integer(_) => CellKind::Integer,
+                ValueRef::Real(_) => CellKind::Real,
+                ValueRef::Blob(_) => CellKind::Binary,
+                ValueRef::Text(b) if !shortened && std::str::from_utf8(b).is_err() => {
+                    CellKind::Unavailable
+                }
+                _ => CellKind::Text,
+            });
+            cost += size_of::<String>() + text.capacity() + 3;
             values.push(text);
             nulls.push(matches!(value, ValueRef::Null));
             truncated.push(shortened);
@@ -238,6 +249,7 @@ fn collect(
                 result.row_keys.push(keys);
                 result.row_versions.push(version(row)?);
             }
+            result.cell_kinds.push(kinds);
             result.rows.push(values);
             result.null_cells.push(nulls);
             result.truncated_cells.push(truncated);

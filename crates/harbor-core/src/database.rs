@@ -1,4 +1,6 @@
 //! Database types shared by session operations and the UI.
+mod cells;
+pub use cells::{CellFilter, CellKind, FilterOp};
 mod mutations;
 mod pagination;
 mod results;

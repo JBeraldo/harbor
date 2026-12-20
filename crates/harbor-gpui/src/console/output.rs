@@ -132,9 +132,14 @@ impl Console {
                     self.inspector = None;
                     if let Some(index) = batch.results.iter().position(|r| !r.columns.is_empty()) {
                         let sets: Vec<_> = batch.results.into_iter().map(Arc::new).collect();
-                        let grid = cx.new(|cx| Grid::new(sets[index].clone(), false, window, cx));
+                        let Some(engine) = self.connection.as_ref().map(|c| c.info.engine) else {
+                            return;
+                        };
+                        let grid =
+                            cx.new(|cx| Grid::new(sets[index].clone(), engine, false, window, cx));
                         cx.subscribe_in(&grid, window, |this, _, event: &GridEvent, window, cx| {
                             match *event {
+                                GridEvent::CopyError(ref message) => this.warn(message.clone(), cx),
                                 GridEvent::Selection(ref rows) if rows.is_empty() => {
                                     this.inspector = None;
                                     cx.notify();

@@ -167,6 +167,7 @@ fn read_only_is_enforced_by_client_and_server() {
         offset: 0,
         page_size: 1,
         equality_filters: &[],
+        cell_filters: &[],
         cursor: None,
     };
     assert_eq!(
@@ -307,6 +308,7 @@ fn grid_pages_and_structure_stay_in_the_explored_schema() -> Result<(), Database
         page_size: 1,
         offset: 0,
         equality_filters: &[],
+        cell_filters: &[],
         cursor: None,
     };
     let catalog = session.explorer_catalog(ns)?;
@@ -333,6 +335,45 @@ fn grid_pages_and_structure_stay_in_the_explored_schema() -> Result<(), Database
     )?;
     assert_eq!(second.results.rows[0][0], "2");
     assert!(second.results.null_cells[0][1] && !second.results.truncated);
+    use crate::database::FilterOp;
+    let cells = [
+        second.results.cell_filter(0, 0, FilterOp::Equal).unwrap(),
+        second
+            .results
+            .cell_filter(0, 4, FilterOp::Contains)
+            .unwrap(),
+    ];
+    let singled = session.read_page(
+        TablePageQuery {
+            cell_filters: &cells,
+            ..page()
+        },
+        false,
+    )?;
+    assert_eq!(singled.results.rows, second.results.rows);
+    assert!(
+        first
+            .results
+            .sql_inserts(
+                DatabaseEngine::Postgres,
+                table,
+                &first.metadata,
+                &[0],
+                false
+            )
+            .is_err()
+    );
+    let statement = second
+        .results
+        .sql_inserts(
+            DatabaseEngine::Postgres,
+            table,
+            &second.metadata,
+            &[0],
+            false,
+        )
+        .unwrap();
+    assert!(statement.contains("E'x'';--'"));
     let fk = &first.metadata.foreign_keys[0];
     assert_eq!(fk.referenced_schema, Some("grid.test".into()));
     assert_eq!(fk.columns, ["code", "tenant"]);

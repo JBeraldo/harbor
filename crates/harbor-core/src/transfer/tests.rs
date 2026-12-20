@@ -164,6 +164,7 @@ fn csv_transfers_preserve_full_data_and_report_partial_commits() {
             sort_column: Some("id".into()),
             sort_descending: false,
             equality_filters: vec![],
+            cell_filters: vec![],
             spreadsheet_safe: false,
         };
         assert_eq!(
@@ -189,6 +190,7 @@ fn csv_transfers_preserve_full_data_and_report_partial_commits() {
             sort_column: None,
             sort_descending: false,
             equality_filters: vec![],
+            cell_filters: vec![],
             spreadsheet_safe: false,
         };
         assert_eq!(

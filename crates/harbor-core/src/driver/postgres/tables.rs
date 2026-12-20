@@ -496,6 +496,20 @@ impl Live {
             }
         }
 
+        for filter in page.cell_filters {
+            conditions.push(
+                filter
+                    .condition(&metadata, DatabaseEngine::Postgres, |value| {
+                        let SqlValue::Text(text) = value else {
+                            return Err("Invalid PostgreSQL cell filter".into());
+                        };
+                        args.push(Key(text));
+                        Ok(format!("${}", args.len()))
+                    })
+                    .map_err(DatabaseError::Validation)?,
+            );
+        }
+
         // Bound each preview on the server. The extra character and row tell
         // the grid which cells are shortened and whether another page exists.
         let mut projection = metadata

@@ -236,6 +236,7 @@ mod tests {
                     page_size: 50,
                     offset: 0,
                     equality_filters: &[],
+                    cell_filters: &[],
                     cursor: None,
                 },
                 false,

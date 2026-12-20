@@ -22,6 +22,8 @@ pub struct ExportRequest {
     pub sort_column: Option<String>,
     pub sort_descending: bool,
     #[serde(default)]
+    pub cell_filters: Vec<crate::database::CellFilter>,
+    #[serde(default)]
     pub equality_filters: Vec<EqualityFilter>,
     #[serde(default)]
     pub spreadsheet_safe: bool,
@@ -45,15 +47,7 @@ pub fn export_table(
     mut progress: impl FnMut(Progress),
 ) -> Result<Outcome, crate::error::DatabaseError> {
     let metadata = load_metadata(conn, &request.database, &request.table)?;
-    let (sql, params) = table_select(
-        &metadata,
-        &request.database,
-        &request.table,
-        Some(&request.filter),
-        request.sort_column.as_deref(),
-        request.sort_descending,
-        &request.equality_filters,
-    )?;
+    let (sql, params) = table_select(&metadata, &request.selection())?;
     export_file(request, cancel, &mut progress, |file, checkpoint| {
         let query = conn.exec_iter(sql, mysql::Params::Positional(params))?;
         Ok(super::stream::write_rows(
@@ -77,6 +71,7 @@ impl ExportRequest {
             sort_column: self.sort_column.as_deref(),
             sort_descending: self.sort_descending,
             equality_filters: &self.equality_filters,
+            cell_filters: &self.cell_filters,
             page_size: 0,
             offset: 0,
             cursor: None,

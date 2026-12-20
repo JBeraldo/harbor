@@ -250,6 +250,7 @@ impl TableView {
                         page_size: next.page_size,
                         offset,
                         equality_filters: &next.equality_filters,
+                        cell_filters: &next.cell_filters,
                         cursor: cursor.as_deref(),
                     },
                     reset,
@@ -281,7 +282,13 @@ impl TableView {
                     grid.clone()
                 } else {
                     let grid = cx.new(|cx| {
-                        Grid::new(data, this.connection.can_edit_rows(&this.spec), window, cx)
+                        Grid::new(
+                            data,
+                            this.connection.info.engine,
+                            this.connection.can_edit_rows(&this.spec),
+                            window,
+                            cx,
+                        )
                     });
                     cx.observe(&grid, |_, _, cx| cx.notify()).detach();
                     cx.subscribe_in(&grid, window, |this, _, event, window, cx| {
@@ -291,7 +298,11 @@ impl TableView {
                     grid
                 };
                 grid.update(cx, |g, cx| {
-                    g.set_metadata(this.metadata.clone(), cx);
+                    g.set_metadata(
+                        (!this.spec.view).then(|| this.spec.table.clone()),
+                        this.metadata.clone(),
+                        cx,
+                    );
                     g.set_sort(
                         this.spec.sort_column.as_deref(),
                         this.spec.sort_descending,
@@ -304,11 +315,21 @@ impl TableView {
     }
 
     fn grid_event(&mut self, event: &GridEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locked() && !matches!(event, GridEvent::FinishEdit) {
+        if self.locked() && !matches!(event, GridEvent::FinishEdit | GridEvent::CopyError(_)) {
             return;
         }
         match *event {
             GridEvent::FinishEdit => self.commit_cell(cx),
+            GridEvent::CopyError(ref message) => {
+                self.error.clone_from(message);
+                cx.emit(Event::Message(message.clone()));
+                cx.notify();
+            }
+            GridEvent::Filter(ref filter) => {
+                let mut next = self.spec.clone();
+                next.cell_filters.push(filter.clone());
+                self.load(next, 0, true, window, cx);
+            }
             GridEvent::Sort(c) => {
                 let Some(column) = self.data.as_ref().and_then(|d| d.columns.get(c)) else {
                     return;
@@ -567,7 +588,9 @@ impl TableView {
             IconName::Ellipsis,
         )
         .disabled(self.locked())
-        .dropdown_menu(move |mut menu, _, cx| {
+        .dropdown_menu(move |menu, _, cx| {
+            let mut menu =
+                crate::components::action_menu(menu).accessibility_label("Table actions");
             let Some(view) = owner.upgrade() else {
                 return menu;
             };
@@ -577,7 +600,7 @@ impl TableView {
                 menu = menu
                     .item(
                         PopupMenuItem::new("Review changes")
-                            .icon(IconName::FileCode)
+                            .icon(IconName::FileDiff)
                             .on_click(move |_, w, cx| {
                                 let _ = table.update(cx, |this, cx| this.review(w, cx));
                             }),
@@ -587,9 +610,9 @@ impl TableView {
             if transfers {
                 for (label, icon, import, ext) in [
                     ("Import CSV…", IconName::Upload, true, "csv"),
-                    ("Export CSV…", IconName::Download, false, "csv"),
-                    ("Export JSON…", IconName::Download, false, "json"),
-                    ("Export SQL inserts…", IconName::Download, false, "sql"),
+                    ("Export CSV…", IconName::FileSpreadsheet, false, "csv"),
+                    ("Export JSON…", IconName::FileBraces, false, "json"),
+                    ("Export SQL inserts…", IconName::FileCode, false, "sql"),
                 ] {
                     let table = owner.clone();
                     menu = menu.item(
@@ -612,11 +635,13 @@ impl TableView {
                     continue;
                 }
                 let table = owner.clone();
-                menu = menu.item(PopupMenuItem::new(label).icon(IconName::FileCode).on_click(
-                    move |_, _, cx| {
-                        let _ = table.update(cx, |this, cx| this.generate(insert, cx));
-                    },
-                ));
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(IconName::SquareTerminal)
+                        .on_click(move |_, _, cx| {
+                            let _ = table.update(cx, |this, cx| this.generate(insert, cx));
+                        }),
+                );
             }
             menu
         });
@@ -703,6 +728,46 @@ impl TableView {
             )
     }
 
+    fn cell_filter_chips(&self, cx: &Context<Self>) -> impl IntoElement {
+        let blocked = self.blocked();
+        h_flex().flex_wrap().gap_1().px_2().py_1().children(
+            self.spec
+                .cell_filters
+                .iter()
+                .enumerate()
+                .map(|(i, filter)| {
+                    use harbor_core::database::FilterOp;
+                    let op = match filter.op {
+                        FilterOp::Equal => "=",
+                        FilterOp::NotEqual => "≠",
+                        FilterOp::Contains => "contains",
+                        FilterOp::IsNull => "IS NULL",
+                        FilterOp::IsNotNull => "IS NOT NULL",
+                    };
+                    let value = match &filter.value {
+                        SqlValue::Text(s) => format!(" {s:?}"),
+                        SqlValue::Int(s) | SqlValue::UInt(s) | SqlValue::Double(s) => {
+                            format!(" {s}")
+                        }
+                        _ => String::new(),
+                    };
+                    let label = format!("{} {op}{value}", filter.column);
+                    Button::new(("remove-cell-filter", i))
+                        .small()
+                        .outline()
+                        .child(div().max_w(px(260.)).truncate().child(label.clone()))
+                        .icon(IconName::X)
+                        .tooltip(format!("Remove filter · {label}"))
+                        .disabled(blocked)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let mut next = this.spec.clone();
+                            next.cell_filters.remove(i);
+                            this.load(next, 0, true, window, cx);
+                        }))
+                }),
+        )
+    }
+
     fn data_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let blocked = self.blocked();
         let relation = !self.spec.equality_filters.is_empty();
@@ -725,6 +790,7 @@ impl TableView {
             .flex_1()
             .min_h_0()
             .child(self.filters(cx))
+            .when(!self.spec.cell_filters.is_empty(), |v| v.child(self.cell_filter_chips(cx)))
             .when(relation, |v| {
                 let columns = self.spec.equality_filters.iter().map(|f| f.column.as_str()).collect::<Vec<_>>().join(" + ");
                 v.child(row().child(hint(cx, format!("Related row · {columns}")))

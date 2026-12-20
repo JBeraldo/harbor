@@ -1,18 +1,21 @@
 use super::*;
 #[cfg(not(target_os = "macos"))]
 use crate::components::{section, sidebar_item};
-use crate::{components::glass, console::Panel};
+use crate::{
+    components::{action_menu, glass},
+    console::Panel,
+};
 use gpui::{Decorations, TestSupportExt, WindowButton, WindowButtonLayout};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
-    CursorStyle, IntoElement, MouseButton, Render, SharedString,
+    CursorStyle, IntoElement, MouseButton, Render, SharedString, WeakEntity,
     assets::IconName,
     component::{
-        Disableable, Icon, Selectable, Sizable, TitleBar,
+        Disableable, Icon, Selectable, Sizable, TitleBar, WindowExt,
         button::{Button, ButtonVariants},
         h_flex,
         input::Input,
-        menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
         v_flex,
     },
     div,
@@ -21,6 +24,10 @@ use gpui_kit::{
 };
 
 use crate::components::{small_icon, text_action as tool, title_action as icon_button};
+
+const TOOLBAR_HEIGHT: gpui::Pixels = px(58.);
+const CUSTOM_TITLE_BAR: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+const TRAFFIC_LIGHT_INSET: gpui::Pixels = px(if cfg!(target_os = "macos") { 92. } else { 0. });
 
 #[derive(Clone)]
 struct DragTab {
@@ -40,8 +47,98 @@ impl Render for DragTab {
 }
 
 impl Workspace {
+    fn tab_menu(&self, menu: PopupMenu, owner: &WeakEntity<Self>, id: &str, cx: &App) -> PopupMenu {
+        let Some(index) = self.tabs.iter().position(|t| t.id() == id) else {
+            return menu;
+        };
+        let tab = &self.tabs[index];
+        let active = self.active == id;
+        let busy = tab.busy(cx);
+        let locked = self.prompting || self.saves.pending() || self.file_busy;
+        let left = &self.tabs[..index];
+        let right = &self.tabs[index + 1..];
+        let left_busy = left.iter().any(|t| t.busy(cx));
+        let right_busy = right.iter().any(|t| t.busy(cx));
+        let others_busy = left_busy || right_busy;
+        let close_target = id.to_owned();
+        let close_owner = owner.clone();
+        let mut menu =
+            action_menu(menu).accessibility_label(format!("Actions for {}", tab.label(cx)));
+        if matches!(tab, Tab::Table { .. }) {
+            let target = id.to_owned();
+            let split_owner = owner.clone();
+            let can_split = matches!(self.active_tab(), Some(Tab::Table { .. }))
+                && !active
+                && self.beside.as_deref() != Some(id)
+                && !self.activity(cx).editing;
+            menu = menu
+                .item(
+                    PopupMenuItem::new("Open beside active table")
+                        .icon(IconName::Columns2)
+                        .disabled(!can_split)
+                        .on_click(move |_, _, cx| {
+                            let _ = split_owner
+                                .update(cx, |this, cx| this.select(target.clone(), true, cx));
+                        }),
+                )
+                .separator();
+        }
+        menu = menu
+            .item(
+                PopupMenuItem::new("Close tab")
+                    .icon(IconName::X)
+                    .when(active, |item| item.action(Box::new(CloseTab)))
+                    .disabled(locked || self.database_busy || busy)
+                    .on_click(move |_, window, cx| {
+                        let _ = close_owner.update(cx, |this, cx| {
+                            this.request_close(Some(close_target.clone()), window, cx)
+                        });
+                    }),
+            )
+            .separator();
+        for (label, icon, direction, unavailable) in [
+            (
+                "Close tabs to the left",
+                IconName::PanelLeftClose,
+                CloseTabs::Left,
+                left.is_empty() || left_busy,
+            ),
+            (
+                "Close tabs to the right",
+                IconName::PanelRightClose,
+                CloseTabs::Right,
+                right.is_empty() || right_busy,
+            ),
+            (
+                "Close other tabs",
+                IconName::LayersMinus,
+                CloseTabs::Others,
+                self.tabs.len() == 1 || others_busy,
+            ),
+            (
+                "Close all tabs",
+                IconName::CopyX,
+                CloseTabs::All,
+                busy || others_busy,
+            ),
+        ] {
+            let target = id.to_owned();
+            let owner = owner.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .icon(icon)
+                    .disabled(locked || unavailable)
+                    .on_click(move |_, window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.request_close_group(&target, direction, window, cx);
+                        });
+                    }),
+            );
+        }
+        menu
+    }
+
     fn tab_strip(&self, cx: &Context<Self>) -> impl IntoElement {
-        let can_split = matches!(self.active_tab(), Some(Tab::Table { .. }));
         let mut strip = h_flex()
             .id("tabs")
             .track_scroll(&self.tab_scroll)
@@ -126,52 +223,11 @@ impl Workspace {
                     cx.stop_propagation();
                     this.select(select_id.clone(), false, cx);
                 }))
-                .context_menu(move |menu, _, _| {
-                    let close_target = id.clone();
-                    let close_owner = owner.clone();
-                    let mut menu = menu;
-                    if !sql {
-                        let target = id.clone();
-                        let split_owner = owner.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new("Open beside active table")
-                                .disabled(!can_split || active)
-                                .on_click(move |_, _, cx| {
-                                    let _ = split_owner.update(cx, |this, cx| {
-                                        this.select(target.clone(), true, cx)
-                                    });
-                                }),
-                        );
-                    }
-                    menu = menu.item(
-                        PopupMenuItem::new(if sql {
-                            "Close SQL console"
-                        } else {
-                            "Close table tab"
-                        })
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            let _ = close_owner.update(cx, |this, cx| {
-                                this.request_close(Some(close_target.clone()), window, cx)
-                            });
-                        }),
-                    );
-                    for (label, direction) in [
-                        ("Close tabs to the left", CloseTabs::Left),
-                        ("Close tabs to the right", CloseTabs::Right),
-                        ("Close other tabs", CloseTabs::Others),
-                        ("Close all tabs", CloseTabs::All),
-                    ] {
-                        let target = id.clone();
-                        let owner = owner.clone();
-                        menu =
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                let _ = owner.update(cx, |this, cx| {
-                                    this.request_close_group(&target, direction, window, cx);
-                                });
-                            }));
-                    }
-                    menu
+                .context_menu(move |menu, _, cx| {
+                    let Some(view) = owner.upgrade() else {
+                        return menu;
+                    };
+                    view.read(cx).tab_menu(menu, &owner, &id, cx)
                 });
             strip = strip.child(
                 h_flex()
@@ -274,15 +330,19 @@ impl Workspace {
             .child(Icon::new(IconName::ChevronDown).xsmall())
             .dropdown_menu(move |menu, _, _| {
                 let owner = owner.clone();
-                menu.item(
-                    PopupMenuItem::new(restore_label)
-                        .disabled(restore_disabled)
-                        .on_click(move |_, w, cx| {
-                            let _ = owner.update(cx, |this, cx| {
-                                this.database_file(database::Operation::Restore, w, cx)
-                            });
-                        }),
-                )
+                action_menu(menu)
+                    .accessibility_label("Session actions")
+                    .label(label)
+                    .item(
+                        PopupMenuItem::new(restore_label)
+                            .icon(IconName::ArchiveRestore)
+                            .disabled(restore_disabled)
+                            .on_click(move |_, w, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.database_file(database::Operation::Restore, w, cx)
+                                });
+                            }),
+                    )
             })
             .into_any_element();
         glass(cx)
@@ -316,6 +376,99 @@ impl Workspace {
             )
     }
 
+    fn workspace_menu(&self, menu: PopupMenu, owner: &WeakEntity<Self>) -> PopupMenu {
+        let sql = matches!(self.active_tab(), Some(Tab::Sql { .. }));
+        let command = |label: &'static str, icon, event: Event| {
+            let owner = owner.clone();
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .on_click(move |_, w, _| {
+                    let owner = owner.clone();
+                    let event = event.clone();
+                    // Let the popover restore its previous focus before opening
+                    // a dialog or moving focus to a rename field.
+                    w.on_next_frame(move |w, cx| {
+                        let _ = owner.update(cx, |this, cx| this.handle(event, w, cx));
+                    });
+                })
+        };
+        let mut menu = action_menu(menu)
+            .accessibility_label("Workspace actions")
+            .item(
+                command(
+                    "Open table or view…",
+                    IconName::DatabaseSearch,
+                    Event::QuickOpen,
+                )
+                .action(Box::new(QuickOpen))
+                .disabled(self.connection.is_none()),
+            );
+        if !self.layout.explorer {
+            menu = menu
+                .item(command("Connections…", IconName::Server, Event::Manage))
+                .item(command(
+                    "Query history",
+                    IconName::Clock,
+                    Event::OpenLibrary(Panel::History),
+                ));
+        }
+        if sql {
+            menu = menu
+                .separator()
+                .item(
+                    command(
+                        "Save as…",
+                        IconName::Save,
+                        Event::SaveConsole { save_as: true },
+                    )
+                    .action(Box::new(SaveAs))
+                    .disabled(self.file_busy || self.prompting),
+                )
+                .item(command(
+                    "Rename console…",
+                    IconName::Pencil,
+                    Event::RenameConsole,
+                ));
+        }
+        if self.session_path.is_some() {
+            let locked = self.saves.pending() || self.prompting;
+            menu = menu.separator();
+            if sql {
+                let drafts = owner.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Recover unsaved SQL locally")
+                        .icon(IconName::FileClock)
+                        .disabled(locked)
+                        .checked(self.recover)
+                        .on_click(move |_, _, cx| {
+                            let _ = drafts.update(cx, |this, cx| this.toggle_drafts(cx));
+                        }),
+                );
+            }
+            let rows = owner.clone();
+            menu = menu.item(
+                PopupMenuItem::new("Recover staged table values locally")
+                    .icon(IconName::DatabaseBackup)
+                    .disabled(locked)
+                    .checked(self.recover_rows)
+                    .on_click(move |_, w, cx| {
+                        let _ = rows.update(cx, |this, cx| this.request_row_recovery(w, cx));
+                    }),
+            );
+        }
+        menu.separator()
+            .item(
+                PopupMenuItem::new("New window")
+                    .icon(IconName::AppWindow)
+                    .action(Box::new(NewWindow))
+                    .on_click(|_, _, cx| open_workspace(false, cx)),
+            )
+            .item(
+                command("Settings…", IconName::Settings, Event::OpenSettings)
+                    .action(Box::new(OpenSettings)),
+            )
+    }
+
     fn toolbar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let sql = matches!(self.active_tab(), Some(Tab::Sql { .. }));
         let output = matches!(self.active_tab(), Some(Tab::Sql { view, .. }) if view.read(cx).output_visible());
@@ -325,84 +478,14 @@ impl Workspace {
             IconName::PanelLeft
         };
         let owner = cx.weak_entity();
-        let actions = icon_button("more-files", "More actions", IconName::Ellipsis).dropdown_menu(
-            move |mut menu, _, cx| {
+        let actions = icon_button("more-files", "More actions", IconName::Ellipsis)
+            .dropdown_menu(move |menu, _, cx| {
                 let Some(view) = owner.upgrade() else {
                     return menu;
                 };
-                let workspace = view.read(cx);
-                let busy = workspace.file_busy;
-                let explorer_visible = workspace.layout.explorer;
-                let has_session = workspace.session_path.is_some();
-                let recover = workspace.recover;
-                let recover_rows = workspace.recover_rows;
-                let rows = owner.clone();
-                let rename = owner.clone();
-                let drafts = owner.clone();
-                let save_as = owner.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("New Window").on_click(|_, _, cx| open_workspace(false, cx)),
-                );
-                menu = menu.item(PopupMenuItem::new("Settings…").on_click(|_, window, cx| {
-                    crate::settings::open(window, cx);
-                }));
-                if !explorer_visible {
-                    let manage = owner.clone();
-                    menu = menu.item(PopupMenuItem::new("Connections…").on_click(
-                        move |_, w, cx| {
-                            let _ = manage.update(cx, |this, cx| this.handle(Event::Manage, w, cx));
-                        },
-                    ));
-                    {
-                        let (label, target) = ("Query History", Panel::History);
-                        let library = owner.clone();
-                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                            let _ = library.update(cx, |this, cx| {
-                                this.handle(Event::OpenLibrary(target), w, cx)
-                            });
-                        }));
-                    }
-                }
-                if sql {
-                    menu = menu
-                        .separator()
-                        .item(PopupMenuItem::new("Save As…").disabled(busy).on_click(
-                            move |_, w, cx| {
-                                let _ = save_as.update(cx, |this, cx| {
-                                    this.handle(Event::SaveConsole { save_as: true }, w, cx)
-                                });
-                            },
-                        ))
-                        .item(
-                            PopupMenuItem::new("Rename Console…").on_click(move |_, w, cx| {
-                                let _ = rename.update(cx, |this, cx| {
-                                    this.handle(Event::RenameConsole, w, cx)
-                                });
-                            }),
-                        );
-                    if has_session {
-                        menu = menu.separator().item(
-                            PopupMenuItem::new("Recover Unsaved SQL Locally")
-                                .checked(recover)
-                                .on_click(move |_, _, cx| {
-                                    let _ = drafts.update(cx, |this, cx| this.toggle_drafts(cx));
-                                }),
-                        );
-                    }
-                }
-                if has_session {
-                    menu = menu.item(
-                        PopupMenuItem::new("Recover Staged Table Values Locally")
-                            .checked(recover_rows)
-                            .on_click(move |_, w, cx| {
-                                let _ =
-                                    rows.update(cx, |this, cx| this.request_row_recovery(w, cx));
-                            }),
-                    );
-                }
-                menu
-            },
-        );
+                view.read(cx).workspace_menu(menu, &owner)
+            })
+            .anchor(gpui::Anchor::TopRight);
         let custom_linux_controls = cfg!(target_os = "linux")
             && matches!(window.window_decorations(), Decorations::Client { .. });
         let layout = cx.button_layout().unwrap_or(WindowButtonLayout {
@@ -482,7 +565,7 @@ impl Workspace {
             .id("file-tools")
             .flex_1()
             .min_w_0()
-            .h(px(58.))
+            .h(TOOLBAR_HEIGHT)
             .gap_3()
             .pr_4()
             .children(left_controls)
@@ -496,15 +579,40 @@ impl Workspace {
                 ),
             )
             .child(
-                div()
+                h_flex()
+                    .id("workspace-title")
+                    .test_support()
+                    .flex_none()
+                    .h_full()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(px(16.))
-                    .child("Harbor"),
+                    .child("Harbor")
+                    .when(CUSTOM_TITLE_BAR, |title| {
+                        title
+                            .gap_1()
+                            .cursor(CursorStyle::OpenHand)
+                            .child(
+                                Icon::new(IconName::GripVertical)
+                                    .with_size(px(14.))
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .tooltip(|window, cx| {
+                                gpui::component::tooltip::Tooltip::new("Drag to move window")
+                                    .build(window, cx)
+                            })
+                    }),
             )
-            .child(div().w(px(if self.layout.explorer && !self.layout.right {
-                (self.layout.width - 190.).clamp(12., 154.)
-            } else {
-                12.
+            .child(div().w(px({
+                let gap = if self.layout.explorer && !self.layout.right {
+                    (self.layout.width - 190.).clamp(12., 154.)
+                } else {
+                    12.
+                };
+                if CUSTOM_TITLE_BAR {
+                    (gap - 18.).max(0.)
+                } else {
+                    gap
+                }
             })))
             .when_some(self.renaming.as_ref(), |bar, input| {
                 bar.child(
@@ -600,8 +708,8 @@ impl Workspace {
             );
         if cfg!(target_os = "macos") {
             TitleBar::new()
-                .h(px(58.))
-                .pl(px(92.))
+                .h(TOOLBAR_HEIGHT)
+                .pl(TRAFFIC_LIGHT_INSET)
                 .bg(gpui::transparent_black())
                 .border_b_0()
                 .child(bar)
@@ -609,7 +717,7 @@ impl Workspace {
         } else if cfg!(target_os = "linux") {
             let owner = cx.weak_entity();
             TitleBar::new()
-                .h(px(58.))
+                .h(TOOLBAR_HEIGHT)
                 .bg(gpui::transparent_black())
                 .border_b_0()
                 .window_controls(!custom_linux_controls)
@@ -778,6 +886,66 @@ impl Workspace {
     }
 }
 
+// The modal backdrop blocks the normal TitleBar. Capture presses across the
+// exposed toolbar before the backdrop can dismiss the dialog. The dialog surface
+// occludes this strip wherever the two overlap.
+fn modal_window_drag(window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
+    let armed = window.use_state(cx, |_, _| std::cell::Cell::new(false));
+    let press = armed.clone();
+    gpui::deferred(
+        div()
+            .id("modal-window-drag")
+            .test_support()
+            .absolute()
+            .top_0()
+            .left(TRAFFIC_LIGHT_INSET)
+            .right_0()
+            .h(TOOLBAR_HEIGHT)
+            .cursor(CursorStyle::OpenHand)
+            .capture_any_mouse_down(move |e, w, cx| {
+                if e.button != MouseButton::Left {
+                    return;
+                }
+                gpui::component::GlobalState::suppress_text_selection(cx);
+                cx.stop_propagation();
+                press.read(cx).set(e.click_count == 1);
+                if e.click_count == 2 {
+                    if cfg!(target_os = "macos") {
+                        w.titlebar_double_click();
+                    } else {
+                        w.zoom_window();
+                    }
+                }
+            })
+            .child(
+                // The first movement can already be outside the toolbar.
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let drag = armed.clone();
+                        window.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, w, cx| {
+                            if phase.capture()
+                                && drag.read(cx).replace(false)
+                                && e.pressed_button == Some(MouseButton::Left)
+                            {
+                                gpui::base::TextSelection::end(w, cx);
+                                cx.stop_active_drag(w);
+                                w.start_window_move();
+                            }
+                        });
+                        window.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, _, cx| {
+                            if phase.capture() && e.button == MouseButton::Left {
+                                armed.read(cx).set(false);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            ),
+    )
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Reveal a newly selected tab without undoing manual horizontal scrolling.
@@ -819,6 +987,9 @@ impl Render for Workspace {
             .text_size(px(13.))
             .bg(crate::appearance::backdrop(cx))
             .text_color(cx.theme().foreground)
+            .on_action(
+                cx.listener(|this, _: &QuickOpen, w, cx| this.handle(Event::QuickOpen, w, cx)),
+            )
             .on_action(cx.listener(|this, _: &OpenSql, w, cx| this.handle(Event::OpenSql, w, cx)))
             .on_action(cx.listener(|this, _: &SaveSql, w, cx| {
                 this.handle(Event::SaveConsole { save_as: false }, w, cx)
@@ -862,6 +1033,10 @@ impl Render for Workspace {
                 }),
             )
             .child(self.toolbar(window, cx))
+            .when(
+                CUSTOM_TITLE_BAR && window.has_active_dialog(cx),
+                |workspace| workspace.child(modal_window_drag(window, cx)),
+            )
             .child(row)
             .child(
                 h_flex()

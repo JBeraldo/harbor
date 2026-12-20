@@ -24,6 +24,7 @@ use uuid::Uuid;
 gpui_kit::actions!(
     harbor,
     [
+        QuickOpen,
         OpenSql,
         SaveSql,
         SaveAs,
@@ -38,6 +39,15 @@ gpui_kit::actions!(
 pub fn bind_keys(cx: &mut App) {
     crate::console::bind_keys(cx);
     cx.bind_keys([
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-p"
+            } else {
+                "ctrl-p"
+            },
+            QuickOpen,
+            None,
+        ),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-,"
@@ -126,6 +136,7 @@ pub fn set_macos_menus(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
     cx.on_action(|_: &NewWindow, cx| open_workspace(false, cx));
     cx.on_action(|_: &NewConsole, cx| dispatch(cx, Event::NewConsole(String::new())));
+    cx.on_action(|_: &QuickOpen, cx| dispatch(cx, Event::QuickOpen));
     cx.on_action(|_: &OpenSql, cx| dispatch(cx, Event::OpenSql));
     cx.on_action(|_: &SaveSql, cx| dispatch(cx, Event::SaveConsole { save_as: false }));
     cx.on_action(|_: &SaveAs, cx| dispatch(cx, Event::SaveConsole { save_as: true }));
@@ -145,6 +156,7 @@ pub fn set_macos_menus(cx: &mut App) {
             MenuItem::action("New Console", NewConsole),
             MenuItem::action("New Window", NewWindow),
             MenuItem::action("Open SQL File…", OpenSql),
+            MenuItem::action("Open Table or View…", QuickOpen),
             MenuItem::separator(),
             MenuItem::action("Save", SaveSql),
             MenuItem::action("Save As…", SaveAs),
@@ -174,6 +186,12 @@ fn dispatch(cx: &mut App, event: Event) {
     // Wait for action dispatch to release the window before updating its workspace.
     cx.defer(move |cx| {
         let _ = window.update(cx, |root, window, cx| {
+            use gpui_kit::component::WindowExt;
+            if window.has_active_dialog(cx)
+                && !matches!(event, Event::CloseWindow | Event::CloseActiveTab)
+            {
+                return;
+            }
             if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
                 && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
             {
