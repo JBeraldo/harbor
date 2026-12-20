@@ -84,9 +84,36 @@ impl Default for TableSpec {
 }
 
 pub fn config_dir() -> PathBuf {
-    dirs::config_dir()
-        .expect("Unable to locate the OS configuration directory")
-        .join("com.example.harbor")
+    static CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let parent =
+                dirs::config_dir().expect("Unable to locate the OS configuration directory");
+            migrate_config(&parent).expect("Unable to migrate Harbor configuration")
+        })
+        .clone()
+}
+
+fn migrate_config(parent: &std::path::Path) -> std::io::Result<PathBuf> {
+    let target = parent.join("io.jberaldo.harbor");
+    let legacy = parent.join("com.example.harbor");
+    if target.exists() || !legacy.is_dir() {
+        return Ok(target);
+    }
+    std::fs::create_dir_all(parent)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    for entry in std::fs::read_dir(&legacy)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            std::fs::copy(entry.path(), staging.path().join(entry.file_name()))?;
+        }
+    }
+    match std::fs::rename(staging.path(), &target) {
+        Ok(()) => (),
+        Err(_) if target.is_dir() => (),
+        Err(error) => return Err(error),
+    }
+    Ok(target)
 }
 
 fn open_workspace(primary: bool, cx: &mut App) {
@@ -180,5 +207,37 @@ fn postgres_test_connection() -> Connection {
         database: info.selected_database.clone(),
         info: Arc::new(info),
         session: Arc::new(session),
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    #[test]
+    fn copies_previous_settings_once_without_overwriting_either_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("com.example.harbor");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("connections.json"), "original").unwrap();
+        std::fs::write(old.join("workspace-gpui.json"), "drafts").unwrap();
+
+        let new = super::migrate_config(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(new.join("connections.json")).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new.join("workspace-gpui.json")).unwrap(),
+            "drafts"
+        );
+        std::fs::write(new.join("connections.json"), "updated").unwrap();
+        super::migrate_config(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(new.join("connections.json")).unwrap(),
+            "updated"
+        );
+        assert_eq!(
+            std::fs::read_to_string(old.join("connections.json")).unwrap(),
+            "original"
+        );
     }
 }

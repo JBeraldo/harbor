@@ -3397,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "harbor-core"
-version = "0.3.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "harbor-gpui"
-version = "0.3.0"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "criterion",

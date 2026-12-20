@@ -5,6 +5,8 @@
 
 Harbor is a native desktop database client built with Rust and GPUI. Connect to MySQL, MariaDB, PostgreSQL or SQLite to browse data and run SQL.
 
+Harbor 0.1.0 is being prepared as a beta release. See the [beta release notes](docs/beta-release.md) for known limitations and migration details.
+
 ## Get started
 
 Install [Rust](https://rustup.rs/) 1.100 or later and the [platform prerequisites](docs/development/building.md), then run:
@@ -20,6 +22,8 @@ Open Connection Manager, add a connection and select **Save and connect**. Doubl
 ## Documentation
 
 The [documentation wiki](docs/README.md) has guides for connections, table editing, transactions, backups, building and development.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for pull requests and contribution rules.
 
 ## License
 

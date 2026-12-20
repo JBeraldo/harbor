@@ -5,7 +5,9 @@ use std::fs;
 use std::path::PathBuf;
 
 #[cfg(not(all(debug_assertions, target_os = "macos")))]
-const KEYRING_SERVICE: &str = "com.example.harbor";
+const KEYRING_SERVICE: &str = "io.jberaldo.harbor";
+#[cfg(not(all(debug_assertions, target_os = "macos")))]
+const LEGACY_KEYRING_SERVICE: &str = "com.example.harbor";
 
 /// The protocol selected before login. MySQL and MariaDB share a backend.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -490,7 +492,17 @@ impl ProfileStore {
         let entry = Entry::new(KEYRING_SERVICE, id).map_err(|error| error.to_string())?;
         match entry.get_password() {
             Ok(password) => Ok(Some(password)),
-            Err(KeyringError::NoEntry) => Ok(None),
+            Err(KeyringError::NoEntry) => {
+                let legacy =
+                    Entry::new(LEGACY_KEYRING_SERVICE, id).map_err(|error| error.to_string())?;
+                match legacy.get_password() {
+                    Ok(password) => Ok(Some(password)),
+                    Err(KeyringError::NoEntry) => Ok(None),
+                    Err(error) => Err(format!(
+                        "Could not read the previous system keyring: {error}"
+                    )),
+                }
+            }
             Err(error) => Err(format!("Could not read the system keyring: {error}")),
         }
     }
@@ -499,16 +511,30 @@ impl ProfileStore {
     fn write_password(&self, id: &str, password: &str) -> Result<(), String> {
         Entry::new(KEYRING_SERVICE, id)
             .and_then(|entry| entry.set_password(password))
-            .map_err(|error| format!("Could not save the password to the system keyring: {error}"))
+            .map_err(|error| {
+                format!("Could not save the password to the system keyring: {error}")
+            })?;
+        Self::delete_legacy_password(id)
     }
 
     #[cfg(not(all(debug_assertions, target_os = "macos")))]
     fn delete_password(&self, id: &str) -> Result<(), String> {
         let entry = Entry::new(KEYRING_SERVICE, id).map_err(|error| error.to_string())?;
         match entry.delete_credential() {
-            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+            Ok(()) | Err(KeyringError::NoEntry) => Self::delete_legacy_password(id),
             Err(error) => Err(format!(
                 "Could not remove the password from the system keyring: {error}"
+            )),
+        }
+    }
+
+    #[cfg(not(all(debug_assertions, target_os = "macos")))]
+    fn delete_legacy_password(id: &str) -> Result<(), String> {
+        let entry = Entry::new(LEGACY_KEYRING_SERVICE, id).map_err(|error| error.to_string())?;
+        match entry.delete_credential() {
+            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+            Err(error) => Err(format!(
+                "Could not remove the previous keyring password: {error}"
             )),
         }
     }
