@@ -114,7 +114,7 @@ pub(super) fn collect_page(
     limit: usize,
     metadata: &TableMetadata,
 ) -> Result<QueryResults, DatabaseError> {
-    let mut budget = usize::MAX;
+    let mut budget = crate::database::TABLE_PAGE_BYTES;
     let references = columns
         .iter()
         .enumerate()
@@ -187,16 +187,13 @@ fn collect(
         let mut values = Vec::with_capacity(width);
         let mut nulls = Vec::with_capacity(width);
         let mut truncated = Vec::with_capacity(width);
-        for (i, binary) in result.binary_columns.iter_mut().enumerate() {
+        for i in 0..width {
             let value = row.get_ref(i)?;
             let (text, shortened) = match value {
                 ValueRef::Null => ("NULL".into(), false),
                 ValueRef::Integer(n) => (n.to_string(), false),
                 ValueRef::Real(n) => (n.to_string(), false),
-                ValueRef::Blob(bytes) => {
-                    *binary = true;
-                    (format_binary(bytes), bytes.len() > MAX_BINARY_BYTES)
-                }
+                ValueRef::Blob(bytes) => (format_binary(bytes), bytes.len() > MAX_BINARY_BYTES),
                 ValueRef::Text(bytes) => {
                     let prefix = &bytes[..bytes.len().min((MAX_CELL_CHARS + 1) * 4)];
                     let s = String::from_utf8_lossy(prefix);
@@ -221,6 +218,17 @@ fn collect(
             nulls.push(matches!(value, ValueRef::Null));
             truncated.push(shortened);
         }
+        if !key_indices.is_empty() {
+            cost += 64
+                + key_indices
+                    .iter()
+                    .map(|&i| size_of::<SqlValue>() + values[i].len())
+                    .sum::<usize>();
+        }
+        cost += references
+            .iter()
+            .map(|&(i, name)| size_of::<(String, SqlValue)>() + name.len() + values[i].len())
+            .sum::<usize>();
         if let Some(left) = budget.checked_sub(cost) {
             *budget = left;
             if !references.is_empty() {
@@ -248,6 +256,9 @@ fn collect(
                     .unwrap_or_default();
                 result.row_keys.push(keys);
                 result.row_versions.push(version(row)?);
+            }
+            for (binary, kind) in result.binary_columns.iter_mut().zip(&kinds) {
+                *binary |= matches!(kind, crate::database::CellKind::Binary);
             }
             result.cell_kinds.push(kinds);
             result.rows.push(values);

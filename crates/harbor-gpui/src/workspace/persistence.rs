@@ -58,34 +58,30 @@ impl Writer {
 
 impl Workspace {
     pub(super) fn snapshot(&self, closing: bool, cx: &App) -> Session {
-        let mut session = Session {
-            profile_id: self
-                .connection
-                .as_ref()
-                .map(|c| c.profile_id.clone())
-                .unwrap_or_default(),
-            table_target: self
-                .connection
-                .as_ref()
-                .map(|c| c.session.recovery_target()),
-            active: self.active.clone(),
-            recover: self.recover,
-            recover_rows: self.recover_rows,
-            layout: self.layout.clone(),
-            ..Default::default()
+        let active = self.active_source();
+        let mut staged = if self.recover_rows {
+            self.waiting_drafts.clone()
+        } else {
+            Default::default()
         };
-        // Closing discards only drafts the user could see and confirm.
-        if self.recover_rows {
-            session.staged.clone_from(&self.waiting_drafts);
-        }
-        session.tab_order = self.tabs.iter().map(|tab| tab.id().to_owned()).collect();
+        let mut sources: std::collections::BTreeMap<_, _> = self
+            .sources
+            .iter()
+            .map(|(&id, owner)| {
+                (
+                    id,
+                    owner.snapshot(if id == active { &self.active } else { "" }),
+                )
+            })
+            .collect();
         for tab in &self.tabs {
+            let session = sources.get_mut(&tab.source()).expect("tab owner");
             match tab {
-                Tab::Sql { doc, view } => session.documents.push(doc.snapshot(
+                Tab::Sql { doc, view, .. } => session.documents.push(doc.snapshot(
                     &view.read(cx).editor.read(cx).value(),
                     self.recover && !closing,
                 )),
-                Tab::Table { id, view } => {
+                Tab::Table { id, view, .. } => {
                     let spec = view.read(cx).spec();
                     if spec.equality_filters.is_empty() {
                         session.tables.push((id.clone(), spec));
@@ -93,33 +89,30 @@ impl Workspace {
                             && !closing
                             && let Some(draft) = view.read(cx).row_draft()
                         {
-                            let key = if session.staged.contains_key(id) {
+                            let key = if staged.contains_key(id) {
                                 Uuid::new_v4().to_string()
                             } else {
                                 id.clone()
                             };
-                            session.staged.insert(key, draft);
+                            staged.insert(key, draft);
                         }
                     }
                 }
             }
         }
-        if self.connection.is_none()
-            && let Some(pending) = &self.pending
-        {
-            session.profile_id = pending.profile_id.clone();
-            session.table_target.clone_from(&pending.table_target);
-            let mut order = pending.tab_order.clone();
-            for id in &session.tab_order {
-                if !order.contains(id) {
-                    order.push(id.clone());
-                }
-            }
-            session.tab_order = order;
-            session.active = pending.active.clone();
-            session.tables = pending.tables.clone();
+        Session {
+            version: Session::VERSION,
+            current: sources.remove(&active).expect("active source"),
+            tab_order: self.tab_order(),
+            other_sources: sources
+                .into_values()
+                .filter(|s| !s.documents.is_empty() || !s.tables.is_empty())
+                .collect(),
+            staged,
+            recover: self.recover,
+            recover_rows: self.recover_rows,
+            layout: self.layout.clone(),
         }
-        session
     }
 
     fn write_snapshot(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
@@ -274,6 +267,7 @@ impl Workspace {
                     return;
                 }
                 this.saves.pending = None;
+                super::cancel_quit(cx);
                 this.status = match result {
                     Err(e) => format!("Could not save workspace: {e}"),
                     Ok(()) => {
@@ -320,16 +314,23 @@ mod tests {
         let mut writer = Writer::default();
         let snapshot = |draft| Session {
             recover: true,
-            documents: vec![Document {
-                draft,
+            current: SavedSource {
+                documents: vec![Document {
+                    draft,
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
+            },
             ..Default::default()
         };
         let autosave = writer.prepare(path.clone(), snapshot(Some("unsaved".into())));
         let close = writer.prepare(path.clone(), snapshot(None));
         close().unwrap();
         autosave().unwrap();
-        assert!(Session::load(&path).unwrap().documents[0].draft.is_none());
+        assert!(
+            Session::load(&path).unwrap().current.documents[0]
+                .draft
+                .is_none()
+        );
     }
 }

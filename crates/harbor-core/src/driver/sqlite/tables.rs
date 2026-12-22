@@ -2,7 +2,7 @@ use super::{catalog::require_main, *};
 use crate::table::changes;
 use crate::transfer::stream::{Field, Output};
 use crate::{
-    database::{MAX_RESULT_ROWS, SqlValue},
+    database::{Keyset, MAX_RESULT_ROWS, Selection, SqlValue},
     sql::quote_standard_identifier as quote,
     table::metadata::{
         ColumnInfo, ForeignKey, ForeignKeyRules, IndexColumnDetails, IndexInfo, TableDetails,
@@ -33,13 +33,12 @@ impl Tables for Live {
                 "Page size must be between 1 and {MAX_RESULT_ROWS}"
             )));
         }
-        let (metadata, mut sql, mut args) = self.selection(&page)?;
-        sql.push_str(" LIMIT ? OFFSET ?");
-        args.push(Value::Integer((page.page_size + 1) as i64));
-        args.push(Value::Integer(page.offset.try_into().map_err(|_| {
-            DatabaseError::Validation("SQLite offset out of range".into())
-        })?));
-
+        let Selection {
+            metadata,
+            sql,
+            args,
+            keyset,
+        } = self.selection(&page)?;
         let mut results = with_timeout(&mut self.conn, self.timeout, |conn| {
             let mut statement = conn.prepare(&sql)?;
             let columns = statement.column_names().map(str::to_owned).collect();
@@ -49,11 +48,8 @@ impl Tables for Live {
         for (json, column) in results.json_columns.iter_mut().zip(&metadata.columns) {
             *json = column.column_type.eq_ignore_ascii_case("json");
         }
-        Ok(TablePage {
-            metadata,
-            results,
-            cursor: None,
-        })
+        let cursor = keyset.next(&results);
+        TablePage::new(page.offset, metadata, results, cursor)
     }
 
     fn structure(
@@ -348,10 +344,7 @@ impl Live {
 }
 
 impl Live {
-    fn selection(
-        &mut self,
-        page: &TablePageQuery<'_>,
-    ) -> Result<(TableMetadata, String, Vec<Value>), DatabaseError> {
+    fn selection(&mut self, page: &TablePageQuery<'_>) -> Result<Selection<Value>, DatabaseError> {
         let metadata = self.structure(page.namespace(), page.table)?.metadata;
         let order = metadata
             .order_columns(page.sort_column, page.sort_descending)
@@ -389,6 +382,28 @@ impl Live {
                     .map_err(DatabaseError::Validation)?,
             );
         }
+        // A PRIMARY KEY can override the declared collation. For example,
+        // a BINARY index allows 'a' and 'A' where ORDER BY ... NOCASE ties.
+        // A rowid alias already imposes a unique integer order.
+        let unique_order = metadata.primary_key().iter().all(|key| {
+            metadata
+                .columns
+                .iter()
+                .any(|c| c.name == *key && c.extra == "ROWID")
+                || self
+                    .conn
+                    .column_metadata(Some("main"), page.table, key.as_str())
+                    .ok()
+                    .and_then(|(_, collation, ..)| collation)
+                    .is_some_and(|name| name.as_bytes().eq_ignore_ascii_case(b"BINARY"))
+        });
+        let keyset = Keyset::new(&metadata, &order, |_| unique_order);
+        let seek = keyset.seek(page, |value| {
+            args.push(parameter(value)?);
+            Ok(format!("?{}", args.len()))
+        })?;
+        let use_offset = seek.is_none();
+        conditions.extend(seek);
         let mut sql = format!("SELECT * FROM main.{}", quote(page.table));
         if !conditions.is_empty() {
             sql.push_str(" WHERE ");
@@ -404,7 +419,22 @@ impl Live {
                 sql.push_str(" DESC");
             }
         }
-        Ok((metadata, sql, args))
+        if page.page_size != 0 {
+            sql.push_str(" LIMIT ?");
+            args.push(Value::Integer((page.page_size + 1) as i64));
+            if use_offset {
+                sql.push_str(" OFFSET ?");
+                args.push(Value::Integer(page.offset.try_into().map_err(|_| {
+                    DatabaseError::Validation("SQLite offset out of range".into())
+                })?));
+            }
+        }
+        Ok(Selection {
+            metadata,
+            sql,
+            args,
+            keyset,
+        })
     }
 }
 
@@ -417,7 +447,12 @@ impl Live {
     ) -> Result<Outcome, DatabaseError> {
         let path = Path::new(&r.path);
         self.check_destination(path)?;
-        let (meta, sql, args) = self.selection(&r.selection())?;
+        let Selection {
+            metadata: meta,
+            sql,
+            args,
+            ..
+        } = self.selection(&r.selection())?;
         let target = DatabaseEngine::Sqlite.qualified_name("main", &r.table);
         let inserts = path
             .extension()
@@ -547,6 +582,134 @@ mod tests {
             cell_filters: &[],
             cursor: None,
         }
+    }
+
+    #[test]
+    fn keysets_handle_ties_direction_filters_and_fallbacks() -> Result<(), DatabaseError> {
+        let mut db = Live::in_memory()?;
+        db.conn.execute_batch(
+            r#"
+            CREATE TABLE items(id INTEGER PRIMARY KEY, "sort""key" TEXT NOT NULL, tenant INTEGER);
+            INSERT INTO items VALUES (1,'b',1),(2,'b',1),(3,'b',1),(4,'a',1),(5,'c',1),(6,'c',2);
+            CREATE VIEW keyless AS SELECT * FROM items;
+            CREATE TABLE nullable(k TEXT PRIMARY KEY);
+            INSERT INTO nullable VALUES(NULL),(NULL),('a');
+            CREATE TABLE tied(k TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(k COLLATE BINARY));
+            INSERT INTO tied VALUES('0'),('a'),('A');
+        "#,
+        )?;
+        let filter = [EqualityFilter {
+            column: "tenant".into(),
+            value: SqlValue::Int("1".into()),
+        }];
+        for (sort, desc, expected) in [
+            (None, false, ["1", "2", "3", "4", "5"]),
+            (Some("id"), true, ["5", "4", "3", "2", "1"]),
+            (Some("sort\"key"), false, ["4", "1", "2", "3", "5"]),
+            (Some("sort\"key"), true, ["5", "1", "2", "3", "4"]),
+        ] {
+            let mut cursor = None;
+            let mut ids = Vec::new();
+            loop {
+                let request = TablePageQuery {
+                    sort_column: sort,
+                    sort_descending: desc,
+                    equality_filters: &filter,
+                    // A sentinel offset proves that the cursor, including the tie breaker, is used.
+                    offset: if cursor.is_some() { 999 } else { 0 },
+                    cursor: cursor.as_ref(),
+                    ..page("items")
+                };
+                let result = db.read_page(request, false)?;
+                ids.extend(result.results.rows.into_iter().map(|row| row[0].clone()));
+                if result.next_offset.is_none() {
+                    assert!(result.cursor.is_none());
+                    break;
+                }
+                cursor = result.cursor;
+                assert!(cursor.is_some() && ids.len() < 5);
+            }
+            assert_eq!(ids, expected);
+        }
+        let first = db.read_page(page("items"), false)?;
+        let changed = db.read_page(
+            TablePageQuery {
+                offset: 2,
+                sort_column: Some("id"),
+                sort_descending: true,
+                cursor: first.cursor.as_ref(),
+                ..page("items")
+            },
+            false,
+        )?;
+        assert_eq!(changed.results.rows[0][0], "4");
+        for request in [
+            page("keyless"),
+            page("nullable"),
+            page("tied"),
+            TablePageQuery {
+                sort_column: Some("tenant"),
+                ..page("items")
+            },
+        ] {
+            let result = db.read_page(request, false)?;
+            assert!(result.cursor.is_none());
+            assert_eq!(result.next_offset, Some(2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_table_pages_keep_rows_keys_and_offsets_aligned() -> Result<(), DatabaseError> {
+        let mut db = Live::in_memory()?;
+        let columns = (0..40)
+            .map(|i| format!(", c{i} TEXT GENERATED ALWAYS AS (printf('%0500d',id))"))
+            .collect::<String>();
+        db.conn.execute_batch(&format!(
+            "CREATE TABLE wide(id INTEGER PRIMARY KEY{columns});
+            WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<500)
+            INSERT INTO wide(id) SELECT x FROM n;
+            CREATE VIEW v AS SELECT * FROM wide;"
+        ))?;
+        for table in ["wide", "v"] {
+            let mut cursor = None;
+            let mut offset = 0;
+            let mut ids = Vec::new();
+            loop {
+                let result = db.read_page(
+                    TablePageQuery {
+                        offset,
+                        page_size: 500,
+                        cursor: cursor.as_ref(),
+                        ..page(table)
+                    },
+                    false,
+                )?;
+                let data = result.results;
+                if table == "wide" {
+                    assert_eq!(data.row_keys.len(), data.rows.len());
+                    assert_eq!(data.row_versions.len(), data.rows.len());
+                }
+                assert!(
+                    data.rows.iter().flatten().map(String::len).sum::<usize>()
+                        <= crate::database::TABLE_PAGE_BYTES
+                );
+                ids.extend(data.rows.iter().map(|row| row[0].parse::<usize>().unwrap()));
+                if offset == 0 {
+                    assert!(data.truncated && !ids.is_empty() && ids.len() < 500);
+                    assert_eq!(result.cursor.is_some(), table == "wide");
+                }
+                let Some(next) = result.next_offset else {
+                    break;
+                };
+                assert_eq!(next, ids.len() as u64);
+                assert!(next > offset && next < 500);
+                offset = next;
+                cursor = result.cursor;
+            }
+            assert_eq!(ids, (1..=500).collect::<Vec<_>>());
+        }
+        Ok(())
     }
 
     #[test]

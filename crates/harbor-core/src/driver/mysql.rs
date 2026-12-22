@@ -183,6 +183,7 @@ impl Connection for Live {
         Ok(TransactionState {
             autocommit: Some(auto),
             active,
+            failed: false,
         })
     }
     fn invalidate_metadata(&mut self) {

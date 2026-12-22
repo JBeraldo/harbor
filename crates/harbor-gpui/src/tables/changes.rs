@@ -1,10 +1,11 @@
+mod insert;
+mod record;
 mod review;
 mod state;
 mod view;
 use super::*;
 use crate::console::{CloseInspector, EditInspector, Inspector};
 use crate::grid::GridEditor;
-use gpui::Focusable;
 use harbor_core::{
     database::{CellUpdate, ChangePreview, RowChange, TableChangeRequest},
     table::{
@@ -12,6 +13,8 @@ use harbor_core::{
         row_ops::{self, CellRequest, InsertRow, RowIdentity},
     },
 };
+use insert::InsertForm;
+pub(super) use record::Record;
 pub(super) use state::Changes;
 use state::identity;
 
@@ -23,6 +26,12 @@ pub(super) struct Inspection {
     editable: bool,
 }
 
+enum EditOrigin {
+    Grid,
+    Record,
+    Inspector,
+}
+
 pub(super) struct CellForm {
     r: usize,
     c: usize,
@@ -30,60 +39,14 @@ pub(super) struct CellForm {
     json: bool,
     nullable: bool,
     inline: bool,
+    record: bool,
     untouched_null: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Copy,
-    Default,
-    Null,
-    Value,
-}
-impl Mode {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Copy => "Copy saved value",
-            Self::Default => "Default",
-            Self::Null => "NULL",
-            Self::Value => "Value",
-        }
-    }
-}
-
-struct Field {
-    column: ColumnInfo,
-    modes: Vec<Mode>,
-    mode: Mode,
-    input: Entity<TextareaState>,
-}
-
-pub(super) struct InsertForm {
-    index: Option<usize>,
-    source: Option<RowIdentity>,
-    fields: Vec<Field>,
 }
 
 pub(super) enum ChangePanel {
     Cell(CellForm),
     Insert(InsertForm),
     Review(TableChangeRequest, Vec<ChangePreview>),
-}
-
-fn modes(col: &ColumnInfo, duplicate: bool, primary: bool) -> Vec<Mode> {
-    let auto = row_ops::automatic(col);
-    let mut modes = vec![];
-    if duplicate && !auto && !primary {
-        modes.push(Mode::Copy);
-    }
-    if auto || col.nullable || col.default_value.is_some() {
-        modes.push(Mode::Default);
-    }
-    if col.nullable {
-        modes.push(Mode::Null);
-    }
-    modes.push(Mode::Value);
-    modes
 }
 
 impl TableView {
@@ -95,7 +58,7 @@ impl TableView {
         let Some(name) = data.columns.get(c) else {
             return false;
         };
-        identity(data, r).is_some()
+        crate::grid::row_identity(data, r)
             && !data.binary_columns[c]
             && !data.primary_key_columns.contains(name)
             && !self.changes.rows.get(&r).is_some_and(|row| row.delete)
@@ -269,11 +232,11 @@ impl TableView {
                 s.trim_start().starts_with(['{', '['])
                     && serde_json::from_str::<serde_json::Value>(s).is_ok()
             });
-        let editable = json && !truncated && self.editable(row, col);
+        let editable = (json || self.record.open) && !truncated && self.editable(row, col);
         let view = cx.new(|cx| Inspector::new(name, value, json, truncated, w, cx));
         view.update(cx, |view, _| view.set_editable(editable));
         cx.subscribe_in(&view, w, move |this, _, _: &EditInspector, w, cx| {
-            this.edit_cell(row, col, true, w, cx);
+            this.start_cell(row, col, EditOrigin::Inspector, w, cx);
         })
         .detach();
         cx.subscribe(&view, |this, _, _: &CloseInspector, cx| {
@@ -303,11 +266,15 @@ impl TableView {
             .child(div().flex_1().min_h_0().child(inspection.view.clone()))
     }
 
-    pub(super) fn edit_cell(
+    pub(super) fn edit_cell(&mut self, r: usize, c: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.start_cell(r, c, EditOrigin::Grid, w, cx);
+    }
+
+    fn start_cell(
         &mut self,
         r: usize,
         c: usize,
-        json: bool,
+        origin: EditOrigin,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -315,11 +282,13 @@ impl TableView {
             return;
         }
         let Some(d) = &self.data else { return };
-        if d.truncated_cells[r][c] && !json {
+        let inspected = matches!(origin, EditOrigin::Inspector);
+        let record = self.record.open && !matches!(origin, EditOrigin::Grid);
+        if d.truncated_cells[r][c] && !inspected {
             return;
         }
         let name = &d.columns[c];
-        let original = if json {
+        let original = if inspected {
             self.inspection.as_ref().and_then(|i| i.original.clone())
         } else {
             (!d.null_cells[r][c]).then(|| d.rows[r][c].clone())
@@ -330,12 +299,12 @@ impl TableView {
             .map_or(original, |u| u.value.clone());
         let untouched_null = value.is_none();
         let value = value.unwrap_or_default();
-        let json = json
+        let json = ((inspected || record) && crate::console::json_container(&value))
             || d.json_columns[c]
             || self
                 .column(name)
                 .is_some_and(|col| col.column_type.eq_ignore_ascii_case("json"));
-        let inline = !json && !value.contains(['\n', '\r']);
+        let inline = !record && !json && !value.contains(['\n', '\r']);
         let nullable = self.column(name).is_some_and(|col| col.nullable);
         let input = cx.new(|cx| {
             let input = TextareaState::new(w, cx);
@@ -380,6 +349,7 @@ impl TableView {
             json,
             nullable,
             inline,
+            record,
             untouched_null,
         }));
         self.changed(cx);
@@ -402,220 +372,6 @@ impl TableView {
             return;
         }
         self.stage(form.r, form.c, Some(value), cx);
-    }
-
-    pub(super) fn insert(
-        &mut self,
-        source_row: Option<usize>,
-        index: Option<usize>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.locked() || !self.connection.can_edit_rows(&self.spec) {
-            return;
-        }
-        let (Some(data), Some(meta)) = (&self.data, &self.metadata) else {
-            return;
-        };
-        let initial = index.and_then(|i| self.changes.inserts.get(i));
-        let source = if let Some(r) = source_row {
-            if self.changes.rows.get(&r).is_some_and(|row| row.delete) {
-                return;
-            }
-            let Some(id) = identity(data, r) else { return };
-            Some(id)
-        } else {
-            initial.and_then(|i| i.source.clone())
-        };
-        let fields = meta
-            .columns
-            .iter()
-            .filter(|col| !row_ops::generated(col))
-            .map(|col| {
-                let modes = modes(
-                    col,
-                    source.is_some(),
-                    data.primary_key_columns.contains(&col.name),
-                );
-                let provided = initial.and_then(|i| i.values.iter().find(|v| v.column == col.name));
-                let mode = if let Some(v) = provided {
-                    if v.value.is_some() {
-                        Mode::Value
-                    } else {
-                        Mode::Null
-                    }
-                } else if initial.is_some_and(|i| i.defaults.contains(&col.name)) {
-                    Mode::Default
-                } else {
-                    modes[0]
-                };
-                let input = cx.new(|cx| {
-                    TextareaState::new(w, cx)
-                        .rows(1)
-                        .submit_on_enter(true)
-                        .placeholder(if mode == Mode::Value {
-                            ""
-                        } else {
-                            mode.label()
-                        })
-                        .default_value(provided.and_then(|v| v.value.clone()).unwrap_or_default())
-                });
-                Field {
-                    column: col.clone(),
-                    modes,
-                    mode,
-                    input,
-                }
-            })
-            .collect();
-        let form = InsertForm {
-            index,
-            source,
-            fields,
-        };
-        for (i, field) in form.fields.iter().enumerate() {
-            cx.subscribe_in(&field.input, w, move |this, input, event, w, cx| {
-                let Some(ChangePanel::Insert(form)) = &mut this.panel else {
-                    return;
-                };
-                let Some(field) = form.fields.get_mut(i).filter(|f| f.input == *input) else {
-                    return;
-                };
-                match event {
-                    InputEvent::Change
-                        if field.mode != Mode::Value && !input.read(cx).value().is_empty() =>
-                    {
-                        field.mode = Mode::Value;
-                        input.update(cx, |state, cx| state.set_placeholder("", w, cx));
-                        cx.notify();
-                    }
-                    InputEvent::PressEnter { .. } => this.stage_insert(cx),
-                    _ => {}
-                }
-            })
-            .detach();
-        }
-        let first = form
-            .fields
-            .iter()
-            .position(|f| f.mode == Mode::Value)
-            .unwrap_or(0);
-        self.inspection = None;
-        self.selected.clear();
-        self.panel = Some(ChangePanel::Insert(form));
-        let owner = cx.weak_entity();
-        let editor = GridEditor::Insert {
-            previous_columns: Vec::new(),
-            render: Box::new(move |col, cx| {
-                owner
-                    .upgrade()
-                    .map(|v| v.read(cx).draft_cell(col, owner.clone(), cx))
-                    .unwrap_or_else(div)
-                    .into_any_element()
-            }),
-        };
-        if let Some(grid) = &self.grid {
-            grid.update(cx, |grid, cx| grid.set_editor(Some(editor), cx));
-        }
-        self.focus_field(first, w, cx);
-        self.changed(cx);
-    }
-
-    fn focus_field(&self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(ChangePanel::Insert(form)) = &self.panel else {
-            return;
-        };
-        let Some(field) = form.fields.get(i) else {
-            return;
-        };
-        if let Some(grid) = &self.grid
-            && let Some(col) = self
-                .data
-                .as_ref()
-                .and_then(|d| d.columns.iter().position(|name| name == &field.column.name))
-        {
-            grid.update(cx, |grid, cx| grid.reveal_column(col, cx));
-        }
-        field.input.update(cx, |state, cx| {
-            state.focus(w, cx);
-            state.select_all(w, cx);
-        });
-    }
-
-    fn draft_cell(&self, col: usize, owner: gpui::WeakEntity<Self>, cx: &App) -> gpui::Div {
-        let Some(ChangePanel::Insert(form)) = &self.panel else {
-            return div();
-        };
-        let Some(name) = self.data.as_ref().and_then(|d| d.columns.get(col)) else {
-            return div();
-        };
-        let Some((i, field)) = form
-            .fields
-            .iter()
-            .enumerate()
-            .find(|(_, f)| &f.column.name == name)
-        else {
-            return hint(cx, "Generated");
-        };
-        let modes = field.modes.clone();
-        let current = field.mode;
-        h_flex()
-            .size_full()
-            .child(
-                div().flex_1().min_w_0().child(
-                    Textarea::new(&field.input)
-                        .small()
-                        .h(px(24.))
-                        .aria_label(format!("Insert {name}")),
-                ),
-            )
-            .when(modes.len() > 1, |v| {
-                v.child(
-                    Button::new(("insert-mode", i))
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::ChevronDown).xsmall())
-                        .tooltip("Value, default or NULL")
-                        .accessibility_label(format!("Value mode for {name}"))
-                        .dropdown_menu(move |menu, _, _| {
-                            let mut menu = crate::components::choice_menu(menu)
-                                .accessibility_label("Value mode");
-                            for mode in modes.iter().copied() {
-                                let owner = owner.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(mode.label())
-                                        .checked(current == mode)
-                                        .on_click(move |_, w, cx| {
-                                            let _ = owner.update(cx, |this, cx| {
-                                                if let Some(ChangePanel::Insert(form)) =
-                                                    &mut this.panel
-                                                    && let Some(field) = form.fields.get_mut(i)
-                                                {
-                                                    field.input.update(cx, |state, cx| {
-                                                        if mode != Mode::Value {
-                                                            state.set_value("", w, cx);
-                                                        }
-                                                        state.set_placeholder(
-                                                            if mode == Mode::Value {
-                                                                ""
-                                                            } else {
-                                                                mode.label()
-                                                            },
-                                                            w,
-                                                            cx,
-                                                        );
-                                                    });
-                                                    field.mode = mode;
-                                                    cx.notify();
-                                                }
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                )
-            })
     }
 
     fn close_editor(&mut self, cx: &mut Context<Self>) {
@@ -648,72 +404,19 @@ impl TableView {
                 && let Some(next) =
                     grid.update(cx, |grid, cx| grid.adjacent_cell(row, col, back, cx))
             {
-                self.edit_cell(row, next, false, w, cx);
+                self.edit_cell(row, next, w, cx);
             }
             cx.stop_propagation();
             return;
         }
-        if let Some(ChangePanel::Insert(form)) = &self.panel
-            && !form.fields.is_empty()
-        {
-            let n = form.fields.len();
-            let current = form
-                .fields
-                .iter()
-                .position(|f| f.input.read(cx).focus_handle(cx).is_focused(w))
-                .unwrap_or(0);
-            self.focus_field(
-                if back {
-                    (current + n - 1) % n
-                } else {
-                    (current + 1) % n
-                },
-                w,
-                cx,
-            );
-            cx.stop_propagation();
-        }
-    }
-
-    fn stage_insert(&mut self, cx: &mut Context<Self>) {
-        let Some(ChangePanel::Insert(form)) = &self.panel else {
-            return;
-        };
-        let mut insert = InsertRow {
-            values: vec![],
-            defaults: vec![],
-            source: form.source.clone(),
-        };
-        for field in &form.fields {
-            let column = field.column.name.clone();
-            let value = field.input.read(cx).value();
-            // A rapid submit can arrive before the input's Change event.
-            let mode = if value.is_empty() {
-                field.mode
-            } else {
-                Mode::Value
-            };
-            match mode {
-                Mode::Copy => {}
-                Mode::Default => insert.defaults.push(column),
-                mode => insert.values.push(CellUpdate {
-                    column,
-                    value: (mode == Mode::Value).then(|| value.to_string()),
-                }),
-            }
-        }
-        if let Some(i) = form.index {
-            self.changes.inserts[i] = insert;
-        } else {
-            self.changes.inserts.push(insert);
-        }
-        self.sync_changes(cx);
+        self.move_insert_field(back, w, cx);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harbor_core::database::SqlValue;
     fn id() -> RowIdentity {
         RowIdentity {
             keys: vec![SqlValue::Int("7".into()), SqlValue::UInt("8".into())],
@@ -736,20 +439,5 @@ mod tests {
         assert_eq!(changes.rows[&0].updates[0].value.as_deref(), Some(""));
         changes.edit(0, id(), change(None), None);
         assert_eq!(changes.count(), 0);
-    }
-
-    #[test]
-    fn duplicate_only_copies_ordinary_columns() {
-        let mut col = ColumnInfo {
-            name: "id".into(),
-            column_type: "bigint".into(),
-            nullable: false,
-            default_value: None,
-            extra: String::new(),
-        };
-        assert!(modes(&col, true, false)[0] == Mode::Copy);
-        assert!(modes(&col, true, true) == [Mode::Value]);
-        col.extra = "auto_increment".into();
-        assert!(modes(&col, true, true)[0] == Mode::Default);
     }
 }

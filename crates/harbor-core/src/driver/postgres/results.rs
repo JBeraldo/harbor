@@ -129,16 +129,32 @@ pub(super) async fn collect_page(
         .iter()
         .filter_map(|key| result.columns.iter().position(|c| c == key))
         .collect::<Vec<_>>();
-    let mut budget = usize::MAX;
+    let mut budget = crate::database::TABLE_PAGE_BYTES;
     while let Some(row) = rows.try_next().await? {
-        if result.rows.len() == limit {
+        if result.truncated || result.rows.len() == limit {
             result.truncated = true;
             continue;
         }
-        let fields = (0..result.columns.len())
+        let fields: Vec<Option<&str>> = (0..result.columns.len())
             .map(|i| row.try_get(i))
             .collect::<Result<Vec<_>, _>>()?;
+        let key_bytes = primary
+            .iter()
+            .map(|&i| size_of::<SqlValue>() + fields[i].map_or(0, str::len))
+            .sum::<usize>()
+            + references
+                .iter()
+                .map(|&i| {
+                    size_of::<(String, SqlValue)>()
+                        + result.columns[i].len()
+                        + fields[i].map_or(0, str::len)
+                })
+                .sum::<usize>();
+        budget = budget.saturating_sub(key_bytes + if primary.is_empty() { 0 } else { 64 });
         retain_preview(&mut result, &fields, &mut budget);
+        if result.truncated {
+            continue;
+        }
         if !primary.is_empty() {
             let truncated = result.truncated_cells.last().unwrap();
             let keys = primary

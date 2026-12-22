@@ -34,8 +34,8 @@ I compared native GPUI renders from the previous desktop interface and the revis
 
 | Check | Evidence or next step |
 | --- | --- |
-| Drag across the toolbar, drag to each edge and recenter | [Dialog tests](../../crates/harbor-gpui/src/components/dialog.rs) and [workspace tests](../../crates/harbor-gpui/src/workspace/ui_tests.rs) check position, bounds, reset and native move dispatch. The GPUI test backend stops at the platform call. |
+| Drag across the toolbar, drag to each edge and recenter | [Dialog tests](../../crates/harbor-gpui/src/components/dialog.rs) and [workspace tests](../../crates/harbor-gpui/src/workspace/ui_tests/windows.rs) check position, bounds, reset and native move dispatch. The GPUI test backend stops at the platform call. |
 | Use menus by keyboard | Workspace tests open Settings, escape back to the SQL editor, verify the target of a tab close, and return to the Explorer after editing a table name. |
-| Select, filter and stage changes | [SQLite interaction tests](../../crates/harbor-gpui/src/tables/database_ui_tests.rs) cover copy formats, filtering the clicked cell and reversing a staged deletion. |
+| Select, filter and stage changes | [SQLite browsing](../../crates/harbor-gpui/src/tables/database_ui_tests/browsing.rs) and [editing tests](../../crates/harbor-gpui/src/tables/database_ui_tests/editing.rs) cover copy formats, filtering the clicked cell and reversing a staged deletion. |
 | Check physical window movement | On macOS and Linux, open two workspaces, drag the second by the exposed toolbar, then drag its dialog back over the toolbar. Only the intended window or dialog should move. Repeat at 980 × 640 and across displays. |
 | Check assistive technology | Verify the title is announced once, Tab stays inside the dialog, and Escape returns to the originating control. Check both themes at increased text size. |

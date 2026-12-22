@@ -166,12 +166,21 @@ impl Connection for Live {
                 },
                 _ => None,
             }),
-            Err(e) if e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => Some(true),
+            // COMMIT in this state succeeds at the protocol level but rolls
+            // everything back. Keep the transaction open for savepoint recovery.
+            Err(e) if e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
+                return Ok(TransactionState {
+                    active: Some(true),
+                    autocommit: Some(true),
+                    failed: true,
+                });
+            }
             Err(e) => return Err(e.into()),
         };
         Ok(TransactionState {
             active,
             autocommit: Some(true),
+            failed: false,
         })
     }
 
@@ -246,6 +255,40 @@ impl Driver for PostgresDriver {
             TransactionCommand::Commit => "COMMIT",
             TransactionCommand::Rollback => "ROLLBACK",
         }
+    }
+
+    fn starts_with_commit(&self, sql: &str) -> bool {
+        // Only inspect the leading command. Later statements may use dollar
+        // quotes, or a ROLLBACK TO may legitimately precede a COMMIT.
+        let mut rest = sql.as_bytes();
+        let mut depth = 0usize;
+        loop {
+            match rest {
+                [b'/', b'*', tail @ ..] => {
+                    depth += 1;
+                    rest = tail;
+                }
+                [b'*', b'/', tail @ ..] if depth > 0 => {
+                    depth -= 1;
+                    rest = tail;
+                }
+                [c, tail @ ..] if depth > 0 || c.is_ascii_whitespace() || *c == b';' => {
+                    rest = tail;
+                }
+                [b'-', b'-', tail @ ..] => {
+                    let Some(end) = tail.iter().position(|c| matches!(c, b'\r' | b'\n')) else {
+                        return false;
+                    };
+                    rest = &tail[end..];
+                }
+                _ => break,
+            }
+        }
+        let word = rest
+            .split(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'$'))
+            .next()
+            .unwrap_or_default();
+        word.eq_ignore_ascii_case(b"COMMIT") || word.eq_ignore_ascii_case(b"END")
     }
 
     fn read_only_query(&self, sql: &str) -> bool {
@@ -350,6 +393,18 @@ mod tests {
             .unwrap(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn failed_transaction_guard_only_checks_the_leading_command() {
+        let driver = driver();
+        assert!(
+            driver.starts_with_commit("/* outer /* inner */ */ ; -- retry\n CoMmIt; SELECT $$1$$")
+        );
+        assert!(driver.starts_with_commit("END TRANSACTION"));
+        assert!(!driver.starts_with_commit("-- COMMIT\nROLLBACK TO s; COMMIT"));
+        assert!(!driver.starts_with_commit("/* COMMIT */ ABORT"));
+        assert!(!driver.starts_with_commit("commit_status"));
     }
 
     #[test]

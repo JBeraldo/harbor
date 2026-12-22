@@ -1,6 +1,7 @@
 //! Database types shared by session operations and the UI.
 mod cells;
 pub use cells::{CellFilter, CellKind, FilterOp};
+mod keyset;
 mod mutations;
 mod pagination;
 mod results;
@@ -13,6 +14,7 @@ pub use pagination::{EqualityFilter, PageCursor, TablePageQuery};
 pub use results::{PreviewBudget, QueryBatch, QueryResults};
 pub use values::{DateValue, SqlValue, TimeValue};
 
+pub(crate) use keyset::{Keyset, Selection};
 pub(crate) use mutations::{
     apply_table_changes, ensure_transactional_table, preview_table_changes,
 };
@@ -32,6 +34,8 @@ pub(crate) use values::{
 use crate::{error::DatabaseError, sql::quote_identifier};
 use mysql::{Conn, Row, prelude::Queryable};
 
+// Independent of the console batch budget. Each visited table owns a page.
+pub(crate) const TABLE_PAGE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_RESULT_ROWS: usize = 500;
 
 pub(crate) fn select_database(

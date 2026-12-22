@@ -10,16 +10,23 @@ pub(super) enum CloseTabs {
 
 pub(super) enum Tab {
     Sql {
+        source: SourceId,
         doc: Document,
         view: Entity<Console>,
     },
     Table {
+        source: SourceId,
         id: String,
         view: Entity<TableView>,
     },
 }
 
 impl Tab {
+    pub(super) fn source(&self) -> SourceId {
+        match self {
+            Self::Sql { source, .. } | Self::Table { source, .. } => *source,
+        }
+    }
     pub(super) fn id(&self) -> &str {
         match self {
             Self::Sql { doc, .. } => &doc.id,
@@ -28,7 +35,9 @@ impl Tab {
     }
     pub(super) fn dirty(&self, cx: &App) -> bool {
         match self {
-            Self::Sql { doc, view } => view.read(cx).editor.read(cx).value().as_ref() != doc.saved,
+            Self::Sql { doc, view, .. } => {
+                view.read(cx).editor.read(cx).value().as_ref() != doc.saved
+            }
             Self::Table { view, .. } => view.read(cx).dirty() || view.read(cx).editing(),
         }
     }
@@ -50,6 +59,25 @@ impl Tab {
 }
 
 impl Workspace {
+    pub(super) fn sort_tabs(&mut self, order: &[String]) {
+        let positions: std::collections::HashMap<_, _> = order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        self.tabs
+            .sort_by_key(|t| positions.get(t.id()).copied().unwrap_or(usize::MAX));
+    }
+
+    pub(super) fn tab_order(&self) -> Vec<String> {
+        let pending = self
+            .sources
+            .values()
+            .filter_map(|s| s.pending.as_ref())
+            .flat_map(|s| s.tables.iter().map(|(id, _)| id.as_str()));
+        merge_order(&self.restore_order, self.tabs.iter().map(Tab::id), pending)
+    }
+
     pub(super) fn select(&mut self, id: String, beside: bool, cx: &mut Context<Self>) {
         if !self.may_switch(cx) {
             return;
@@ -65,6 +93,11 @@ impl Workspace {
                 self.beside = Some(id);
             }
         } else {
+            if self.active != id
+                && let Some(Tab::Table { source, .. }) = self.tabs.iter().find(|t| t.id() == id)
+            {
+                self.remember_table(*source);
+            }
             self.active = id;
             self.beside = None;
             self.renaming = None;
@@ -89,15 +122,15 @@ impl Workspace {
 
     pub(super) fn new_console(
         &mut self,
+        source: SourceId,
         sql: String,
-        name: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.may_switch(cx) {
             return;
         }
-        let name = name.unwrap_or_else(|| {
+        let name = {
             let mut n = 0;
             loop {
                 let name = if n == 0 {
@@ -114,9 +147,10 @@ impl Workspace {
                 }
                 n += 1;
             }
-        });
+        };
         let focus_editor = !self.tabs.is_empty();
         self.add_document(
+            source,
             Document {
                 id: Uuid::new_v4().to_string(),
                 name,
@@ -139,18 +173,20 @@ impl Workspace {
 
     pub(super) fn add_document(
         &mut self,
+        source: SourceId,
         doc: Document,
         sql: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| Console::new(sql, self.connection.clone(), window, cx));
+        let view =
+            cx.new(|cx| Console::new(sql, self.sources[&source].connection.clone(), window, cx));
         view.update(cx, |v, cx| {
-            v.set_database_known(self.known, cx);
+            v.set_database_known(self.sources[&source].known, cx);
             v.set_layout(self.layout.output, self.layout.height, cx);
             v.set_dock_right(self.layout.right, cx);
         });
-        Self::listen(&view, window, cx);
+        Self::listen(source, &view, window, cx);
         cx.subscribe(
             &view.read(cx).editor.clone(),
             |this, _, event: &InputEvent, cx| {
@@ -163,13 +199,14 @@ impl Workspace {
             },
         )
         .detach();
-        self.insert_tab(Tab::Sql { doc, view });
+        self.insert_tab(Tab::Sql { source, doc, view });
         self.sync_controls(cx);
         cx.notify();
     }
 
     pub(super) fn open_table(
         &mut self,
+        source: SourceId,
         spec: TableSpec,
         id: Option<String>,
         window: &mut Window,
@@ -178,12 +215,14 @@ impl Workspace {
         if !self.may_switch(cx) {
             return;
         }
-        let Some(conn) = self.connection.clone() else {
+        let Some(conn) = self.sources[&source].connection.clone() else {
             return;
         };
-        if spec.equality_filters.is_empty() {
+        if id.is_none() && spec.equality_filters.is_empty() {
             for tab in &self.tabs {
-                if let Tab::Table { id, view } = tab {
+                if tab.source() == source
+                    && let Tab::Table { id, view, .. } = tab
+                {
                     let current = view.read(cx).spec();
                     if current.table == spec.table
                         && current.database == spec.database
@@ -205,22 +244,54 @@ impl Workspace {
             }
         }
         let draft = if self.recover_rows && conn.can_edit_rows(&spec) {
-            self.waiting_drafts
+            let matches = self
+                .waiting_drafts
                 .iter()
-                .find(|(_, draft)| draft.matches(&conn, &spec))
+                .filter(|(_, draft)| draft.matches(&conn, &spec))
                 .map(|(key, _)| key.clone())
-                .and_then(|key| self.waiting_drafts.remove(&key))
+                .collect::<Vec<_>>();
+            let key = id
+                .as_ref()
+                .filter(|id| matches.contains(id))
+                .cloned()
+                .or_else(|| {
+                    (matches.len() == 1
+                        && !self.sources.values().any(|source| {
+                            source.pending.as_ref().is_some_and(|pending| {
+                                pending.tables.iter().any(|(id, _)| id == &matches[0])
+                            })
+                        }))
+                    .then(|| matches[0].clone())
+                });
+            if matches.len() > 1 && key.is_none() {
+                self.status = "Several saved drafts match this table. Reconnect their original tabs to recover them.".into();
+            }
+            key.and_then(|key| self.waiting_drafts.remove(&key))
         } else {
             None
         };
-        let view = cx.new(|cx| TableView::new(spec, conn, window, cx));
+        let restoring = id.is_some();
+        let view = cx.new(|cx| {
+            if restoring {
+                TableView::deferred(spec, conn, window, cx)
+            } else {
+                TableView::new(spec, conn, window, cx)
+            }
+        });
         if let Some(draft) = draft {
             view.update(cx, |table, cx| table.offer_recovery(draft, cx));
         }
         view.update(cx, |v, cx| v.set_dock_right(self.layout.right, cx));
-        Self::listen(&view, window, cx);
+        Self::listen(source, &view, window, cx);
+        if id.is_none() {
+            self.remember_table(source);
+        }
         let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        self.insert_tab(Tab::Table { id, view });
+        self.insert_tab(Tab::Table { source, id, view });
+        if restoring {
+            // change_connection synchronizes and saves once after restoring tab order.
+            return;
+        }
         self.sync_controls(cx);
         self.schedule_save(cx);
         cx.notify();
@@ -316,6 +387,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.prompting || self.saves.pending() {
+            if id.is_none() {
+                super::cancel_quit(cx);
+            }
             return;
         }
         let targets = || {
@@ -323,20 +397,24 @@ impl Workspace {
                 .iter()
                 .filter(|t| id.as_ref().is_none_or(|id| t.id() == id))
         };
-        if self.database_busy
-            || self.file_busy
+        if self.file_busy
             || targets().any(|t| t.busy(cx))
-            || (id.is_none() && self.explorer.read(cx).busy())
+            || (id.is_none() && self.busy(cx))
+            || targets().any(|t| self.sources[&t.source()].database_busy)
         {
+            if id.is_none() {
+                super::cancel_quit(cx);
+            }
             self.status = "Wait for the current operation to finish before closing.".into();
             cx.notify();
             return;
         }
         let pending = id.is_none()
             && self
-                .connection
-                .as_ref()
-                .is_some_and(|c| c.session.policy().close == Decision::Confirm);
+                .sources
+                .values()
+                .filter_map(|s| s.connection.as_ref())
+                .any(|c| c.session.policy().close == Decision::Confirm);
         if !pending && !targets().any(|t| t.dirty(cx)) {
             self.finish_close(id, window, cx);
             return;
@@ -360,6 +438,8 @@ impl Workspace {
                 this.prompting = false;
                 if discard {
                     this.finish_close(id, window, cx);
+                } else {
+                    super::cancel_quit(cx);
                 }
                 cx.notify();
             });
@@ -375,7 +455,25 @@ impl Workspace {
             if self.tabs[i].busy(cx) || self.file_busy {
                 return;
             }
-            self.tabs.remove(i);
+            let closed = self.tabs.remove(i);
+            let source = closed.source();
+            if let Tab::Table { view, .. } = closed {
+                self.sources
+                    .get_mut(&source)
+                    .unwrap()
+                    .history
+                    .forget(view.entity_id());
+            }
+            if self.sources.len() > 1
+                && self.sources[&source].connection.is_none()
+                && self.sources[&source]
+                    .pending
+                    .as_ref()
+                    .is_none_or(|s| s.tables.is_empty())
+                && !self.tabs.iter().any(|tab| tab.source() == source)
+            {
+                self.sources.remove(&source);
+            }
             if self.active == id {
                 self.active = self
                     .beside
@@ -401,4 +499,66 @@ impl Workspace {
             self.save_and_close(window, cx);
         }
     }
+}
+
+// Insert pending tables before their next surviving neighbour. The current
+// strip determines the order of live tabs, including any moves since startup.
+fn merge_order<'a>(
+    saved: &[String],
+    live: impl Iterator<Item = &'a str>,
+    pending: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+    let pending: Vec<_> = pending.collect();
+    if pending.is_empty() {
+        return live.map(str::to_owned).collect();
+    }
+    let live: Vec<_> = live.collect();
+    let positions: HashMap<_, _> = live.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let mut remaining: HashSet<_> = pending.iter().copied().collect();
+    let mut before = HashMap::<usize, Vec<&str>>::new();
+    let mut next = live.len();
+    for id in saved.iter().rev() {
+        if let Some(i) = positions.get(id.as_str()) {
+            next = *i;
+        } else if remaining.remove(id.as_str()) {
+            before.entry(next).or_default().push(id);
+        }
+    }
+    let mut order = Vec::with_capacity(live.len() + pending.len());
+    for (i, id) in live.into_iter().map(Some).chain([None]).enumerate() {
+        if let Some(ids) = before.remove(&i) {
+            order.extend(ids.into_iter().rev().map(str::to_owned));
+        }
+        if let Some(id) = id {
+            order.push(id.to_owned());
+        }
+    }
+    // Older snapshots may omit the positions of offline sources.
+    order.extend(
+        pending
+            .into_iter()
+            .filter(|id| remaining.remove(id) && !positions.contains_key(id))
+            .map(str::to_owned),
+    );
+    order
+}
+
+#[test]
+fn pending_tables_keep_positions_across_reorders_and_partial_reconnects() {
+    let saved = ["a", "one", "two", "b", "closed", "three"].map(str::to_owned);
+    let order = merge_order(
+        &saved,
+        ["b", "new", "a"].into_iter(),
+        ["one", "two", "three"].into_iter(),
+    );
+    assert_eq!(order, ["one", "two", "b", "new", "a", "three"]);
+    assert_eq!(
+        merge_order(
+            &order,
+            ["two", "b", "new", "a"].into_iter(),
+            ["one", "three"].into_iter()
+        ),
+        order
+    );
 }

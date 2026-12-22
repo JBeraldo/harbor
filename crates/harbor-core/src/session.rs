@@ -46,6 +46,38 @@ pub struct TablePage {
     pub metadata: TableMetadata,
     pub results: QueryResults,
     pub cursor: Option<PageCursor>,
+    /// Actual position after the retained rows, even if the byte limit cut a page short.
+    pub next_offset: Option<u64>,
+}
+
+impl TablePage {
+    pub(crate) fn new(
+        offset: u64,
+        metadata: TableMetadata,
+        results: QueryResults,
+        cursor: Option<PageCursor>,
+    ) -> Result<Self, DatabaseError> {
+        let next_offset = if results.truncated {
+            if results.rows.is_empty() {
+                return Err(DatabaseError::Validation(
+                    "A row exceeds the table preview budget. Select fewer columns in a SQL console.".into(),
+                ));
+            }
+            Some(
+                offset
+                    .checked_add(results.rows.len() as u64)
+                    .ok_or_else(|| DatabaseError::Validation("Table offset out of range".into()))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            metadata,
+            results,
+            cursor,
+            next_offset,
+        })
+    }
 }
 
 pub struct TableStructure {
@@ -97,7 +129,8 @@ impl DatabaseSession {
         match self.state() {
             SessionState::Ready(state) => state.policy(self.read_only()),
             SessionState::Lost => TransactionPolicy {
-                finish: Decision::Block,
+                commit: Decision::Block,
+                rollback: Decision::Block,
                 restore: Decision::Block,
                 ..TransactionState::default().policy(true)
             },
@@ -162,7 +195,15 @@ impl DatabaseSession {
         }
     }
 
-    // A read may start a transaction in manual mode, including on an error path.
+    // A read can start a manual transaction or abort an explicit PostgreSQL
+    // transaction, even when autocommit is normally on.
+    fn refresh_after_read(&self, live: &mut dyn Connection) {
+        let tx = self.transaction();
+        if tx.autocommit == Some(false) || tx.active == Some(true) {
+            self.refresh_state(live);
+        }
+    }
+
     fn interactive_read<T>(
         &self,
         read: impl FnOnce(&mut dyn Connection) -> Result<T, DatabaseError>,
@@ -170,9 +211,7 @@ impl DatabaseSession {
         let mut live = self.lock()?;
         let result = read(live.as_mut());
         self.observe_error(result.as_ref().err());
-        if self.transaction().autocommit == Some(false) {
-            self.refresh_state(live.as_mut());
-        }
+        self.refresh_after_read(live.as_mut());
         result
     }
 
@@ -273,7 +312,8 @@ mod tests {
             .unwrap();
         assert!(response.batch.error.is_some());
         assert!(session.disconnected());
-        assert_eq!(session.policy().finish, Decision::Block);
+        assert_eq!(session.policy().commit, Decision::Block);
+        assert_eq!(session.policy().rollback, Decision::Block);
         assert_eq!(session.policy().switch, Decision::Confirm);
         assert!(matches!(
             session.begin_query("retry".into()),

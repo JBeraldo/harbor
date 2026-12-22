@@ -46,9 +46,7 @@ impl Transfer {
         self.session.observe_error(outcome.as_ref().err());
         // Join the cancellation worker before issuing any follow-up SQL.
         drop(self.job);
-        if self.session.transaction().autocommit == Some(false) {
-            self.session.refresh_state(live.as_mut());
-        }
+        self.session.refresh_after_read(live.as_mut());
 
         outcome
     }

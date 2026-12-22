@@ -22,22 +22,33 @@ struct BackupPanel {
 }
 
 impl Workspace {
-    pub(super) fn open_backup(&mut self, db: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.activity(cx).busy() || self.activity(cx).table_dirty() || self.prompting {
+    pub(super) fn open_backup(
+        &mut self,
+        source: SourceId,
+        db: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let activity = self.activity_for(source, cx);
+        if activity.busy() || activity.table_dirty() || self.prompting {
             return;
         }
-        let Some(conn) = self.connection.clone() else {
+        let Some(conn) = self.sources[&source].connection.clone() else {
             return;
         };
-        if conn.info.engine == harbor_core::connection::DatabaseEngine::Sqlite {
+        if conn.info.engine.capabilities().backup
+            == harbor_core::capabilities::BackupFormat::SqliteFile
+        {
             self.database_file(
+                source,
                 database::Operation::Backup(db, BackupOptions::default()),
                 window,
                 cx,
             );
             return;
         }
-        let postgres = conn.info.engine == harbor_core::connection::DatabaseEngine::Postgres;
+        let postgres = conn.info.engine.capabilities().backup
+            == harbor_core::capabilities::BackupFormat::PostgresDump;
         let panel = cx.new(|_| BackupPanel {
             postgres,
             options: BackupOptions::default(),
@@ -100,12 +111,13 @@ impl Workspace {
                             return;
                         };
                         let current = workspace.read(cx);
-                        let activity = current.activity(cx);
-                        let switched = current
-                            .connection
-                            .as_ref()
+                        let switched = current.sources.get(&source)
+                            .and_then(|s| s.connection.as_ref())
                             .is_none_or(|c| !Arc::ptr_eq(&c.session, &expected));
-                        if switched || activity.busy() || activity.table_dirty() {
+                        if switched || {
+                            let activity = current.activity_for(source, cx);
+                            activity.busy() || activity.table_dirty()
+                        } {
                             handle.update(cx, |panel, cx| {
                                 panel.error = Some(
                                     "Connection or activity changed. Close this dialog and try again."
@@ -121,6 +133,7 @@ impl Workspace {
                         window.close_dialog(cx);
                         workspace.update(cx, |workspace, cx| {
                             workspace.database_file(
+                                source,
                                 database::Operation::Backup(db.clone(), options),
                                 window,
                                 cx,

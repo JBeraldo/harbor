@@ -141,7 +141,7 @@ pub(crate) fn run_with_budget(
         } else {
             None
         };
-        match collect_result_set(result_set, None, &mut writer, Some(&mut remaining)) {
+        match collect_result_set(result_set, None, &mut writer, &mut remaining) {
             Ok((result, _)) => {
                 let export = writer.and_then(|writer| writer.into_inner().ok());
                 if let Some(export) = &export {
@@ -207,7 +207,7 @@ pub(super) fn collect_result_set<T: Protocol>(
     mut query_result: ResultSet<'_, '_, '_, '_, T>,
     page: Option<PageRows<'_>>,
     export: &mut Option<csv::Writer<LimitedExport>>,
-    mut budget: Option<&mut usize>,
+    budget: &mut usize,
 ) -> Result<(QueryResults, Option<Vec<SqlValue>>), DatabaseError> {
     let (columns, binary_columns, mut json_columns, mut primary_key_indices) = {
         let metadata = query_result.columns();
@@ -334,14 +334,46 @@ pub(super) fn collect_result_set<T: Protocol>(
         {
             *export = None;
         }
-        if truncated
-            || rows.len() == limit
-            || budget.as_deref().is_some_and(|b| *b < PREVIEW_ROW_OVERHEAD)
-        {
+        if truncated || rows.len() == limit || *budget < PREVIEW_ROW_OVERHEAD {
             truncated = true;
             continue;
         }
-        if rows.len() + 1 == limit && !cursor_indices.is_empty() {
+        let values: Vec<String> = (0..columns.len())
+            .map(|index| {
+                row.as_ref(index)
+                    .map(|value| {
+                        display_value(value, binary_columns.get(index).copied().unwrap_or(false))
+                    })
+                    .unwrap_or_else(|| "<missing>".to_owned())
+            })
+            .collect();
+        // Budget retained preview data, independent of the full CSV spool. Include
+        // row vectors and per-cell string headers and flags, not just text lengths.
+        let mut cost = PREVIEW_ROW_OVERHEAD
+            + values
+                .iter()
+                .map(|v| size_of::<String>() + v.capacity() + 3)
+                .sum::<usize>();
+        if editable {
+            // MySQL retains full binary keys even when the displayed cell is shortened.
+            let key_cost = |i: &usize| match row.as_ref(*i) {
+                Some(Value::Bytes(bytes)) => bytes.len() + size_of::<SqlValue>(),
+                _ => 32 + size_of::<SqlValue>(),
+            };
+            cost += 64
+                + primary_key_indices.iter().map(key_cost).sum::<usize>()
+                + reference_indices
+                    .iter()
+                    .map(|i| key_cost(i) + columns[*i].len() + size_of::<String>())
+                    .sum::<usize>();
+        }
+        let Some(next) = budget.checked_sub(cost) else {
+            truncated = true;
+            continue;
+        };
+        *budget = next;
+        // A byte-limited page can end before the requested row count.
+        if !cursor_indices.is_empty() {
             boundary = cursor_indices
                 .iter()
                 .map(|index| {
@@ -354,29 +386,6 @@ pub(super) fn collect_result_set<T: Protocol>(
                 .collect::<Option<Vec<_>>>();
         }
 
-        let values: Vec<String> = (0..columns.len())
-            .map(|index| {
-                row.as_ref(index)
-                    .map(|value| {
-                        display_value(value, binary_columns.get(index).copied().unwrap_or(false))
-                    })
-                    .unwrap_or_else(|| "<missing>".to_owned())
-            })
-            .collect();
-        // Budget retained preview data, independent of the full CSV spool. Include
-        // row vectors and per-cell string headers and flags, not just text lengths.
-        if let Some(left) = budget.as_deref_mut() {
-            let cost = PREVIEW_ROW_OVERHEAD
-                + values
-                    .iter()
-                    .map(|v| size_of::<String>() + v.capacity() + 3)
-                    .sum::<usize>();
-            let Some(next) = left.checked_sub(cost) else {
-                truncated = true;
-                continue;
-            };
-            *left = next;
-        }
         let null_values = (0..columns.len())
             .map(|index| matches!(row.as_ref(index), Some(Value::NULL)))
             .collect();

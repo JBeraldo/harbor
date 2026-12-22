@@ -110,6 +110,26 @@ impl Console {
         .detach();
     }
 
+    fn apply_history(
+        &mut self,
+        sql: String,
+        replace_all: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            if replace_all {
+                editor.replace_all(sql, window, cx);
+            } else {
+                editor.replace(sql, window, cx);
+            }
+            editor.focus(window, cx);
+        });
+        self.panel = None;
+        cx.emit(Event::ActivityChanged);
+        cx.notify();
+    }
+
     pub(super) fn library(&self, _panel: Panel, cx: &Context<Self>) -> impl IntoElement + use<> {
         let search = self.search.read(cx).value().trim().to_lowercase();
         let mut list = v_flex()
@@ -125,25 +145,51 @@ impl Console {
             .filter(|(_, q)| q.to_lowercase().contains(&search))
         {
             found = true;
-            let sql = query.clone();
+            let insert = query.clone();
+            let replace = query.clone();
+            let new_tab = query.clone();
             list = list.child(
-                div()
-                    .id(("history-item", i))
+                v_flex()
                     .px_2()
                     .py_1()
+                    .gap_1()
                     .rounded(px(8.))
-                    .cursor_pointer()
                     .hover(|d| d.bg(cx.theme().list_hover))
                     .child(query.chars().take(400).collect::<String>())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.editor.update(cx, |editor, cx| {
-                            editor.replace_all(sql.clone(), window, cx);
-                            editor.focus(window, cx);
-                        });
-                        this.panel = None;
-                        cx.emit(Event::ActivityChanged);
-                        cx.notify();
-                    })),
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new(("history-insert", i))
+                                    .small()
+                                    .ghost()
+                                    .label("Insert")
+                                    .tooltip("Insert at cursor or replace selection")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_history(insert.clone(), false, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("history-item", i))
+                                    .small()
+                                    .ghost()
+                                    .label("Replace")
+                                    .tooltip("Replace the entire editor")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_history(replace.clone(), true, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("history-new", i))
+                                    .small()
+                                    .ghost()
+                                    .label("New tab")
+                                    .tooltip("Open on this connection")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(Event::NewConsole(new_tab.clone()));
+                                    })),
+                            ),
+                    ),
             );
         }
         if self.library_busy {
@@ -223,4 +269,30 @@ impl Console {
                 |panel, progress| panel.opacity(progress),
             )
     }
+}
+
+#[cfg(test)]
+#[gpui_kit::test]
+fn history_edits_preserve_surrounding_sql(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::base::Root;
+    cx.update(crate::init);
+    cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Console::new("SELECT 1;".into(), None, window, cx));
+        view.update(cx, |this, cx| {
+            this.editor
+                .update(cx, |e, cx| e.set_selected_range(7..8, cx));
+            this.apply_history("42".into(), false, window, cx);
+            assert_eq!(this.editor.read(cx).value().to_string(), "SELECT 42;");
+            this.editor
+                .update(cx, |e, cx| e.set_selected_range(9..9, cx));
+            this.apply_history(" AS answer".into(), false, window, cx);
+            assert_eq!(
+                this.editor.read(cx).value().to_string(),
+                "SELECT 42 AS answer;"
+            );
+            this.apply_history("SELECT 2".into(), true, window, cx);
+            assert_eq!(this.editor.read(cx).value().to_string(), "SELECT 2");
+        });
+        Root::new(view, window, cx)
+    });
 }

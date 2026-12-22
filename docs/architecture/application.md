@@ -23,6 +23,24 @@ extending an existing domain module over exposing adapter internals. When a
 backend lacks an operation, represent that through the driver capability and
 unsupported-operation mechanisms described in the runtime decisions.
 
+## Generated SQL and capabilities
+
+Use [DatabaseEngine::capabilities](../../crates/harbor-core/src/capabilities.rs)
+on the connected engine to choose available controls. Session policy, permissions
+and live server versions can further restrict operations. The
+[explorer](../../crates/harbor-core/src/explorer.rs) takes qualified objects and
+returns no statement for unsupported targets. Pass the previewed statement
+through confirmation to the query job. The [schema editor](../../crates/harbor-core/src/schema.rs)
+builds templates and DDL for review in a console. [Console SQL](../../crates/harbor-core/src/sql/console.rs)
+handles formatting, destructive statement detection and EXPLAIN validation.
+
+The desktop explorer separates catalog loading, tree rows, object actions and
+profile management. The workspace owns the tab strip and stores one global
+`tabOrder` at the root of the session file. Each source retains its own
+connection identity, pending tables and documents. When a source reconnects,
+pending tables return before the next surviving tab in the saved order.
+Control updates collect activity by source before applying locks to views.
+
 ## Organizing a change
 
 Place session-wide database behavior under `harbor-core/src/session`, and
@@ -37,6 +55,19 @@ controls belong in [components](../../crates/harbor-gpui/src/components.rs).
 Split a module when it has a distinct responsibility or becomes difficult to
 navigate. Keep related state transitions and their invariants together; avoid
 introducing a new layer solely to mirror the directory layout.
+
+For example, [TableView](../../crates/harbor-gpui/src/tables/mod.rs) owns the
+table state and coordinates background work. A page change updates the cursor,
+history and visible results together in [paging](../../crates/harbor-gpui/src/tables/paging.rs).
+[Grid events](../../crates/harbor-gpui/src/tables/grid_events.rs) translate
+interactions into table actions. [The view](../../crates/harbor-gpui/src/tables/view.rs)
+renders the controls. Use these boundaries when deciding where a change goes.
+A long file can stay together when its parts change for the same reason.
+
+Group large UI test suites by behavior. Keep shared setup in the parent module
+so [history](../../crates/harbor-gpui/src/workspace/ui_tests/history.rs) and
+[recovery](../../crates/harbor-gpui/src/workspace/ui_tests/recovery.rs) tests
+can use the same workspace fixture.
 
 ## Work, state and persistence
 

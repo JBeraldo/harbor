@@ -1,108 +1,6 @@
 use super::*;
 
-#[derive(Clone)]
-pub(super) enum Object {
-    Database(String),
-    Table(String, String),
-    View(String, String),
-    Trigger(String, String),
-    Function(String, String),
-    Procedure(String, String),
-    Event(String, String),
-    Column(String, String, String),
-    Index(String, String, String),
-    Constraint(String, String, String, String),
-}
-
-impl Object {
-    pub(super) fn kind_and_name(&self) -> (&'static str, &str) {
-        match self {
-            Self::Database(name) => ("database", name),
-            Self::Table(_, name) => ("table", name),
-            Self::View(_, name) => ("view", name),
-            Self::Trigger(_, name) => ("trigger", name),
-            Self::Function(_, name) => ("function", name),
-            Self::Procedure(_, name) => ("procedure", name),
-            Self::Event(_, name) => ("event", name),
-            Self::Column(_, _, name) => ("column", name),
-            Self::Index(_, _, name) => ("index", name),
-            Self::Constraint(_, _, name, _) => ("constraint", name),
-        }
-    }
-
-    fn database(&self) -> &str {
-        match self {
-            Self::Database(db)
-            | Self::Table(db, _)
-            | Self::View(db, _)
-            | Self::Trigger(db, _)
-            | Self::Function(db, _)
-            | Self::Procedure(db, _)
-            | Self::Event(db, _)
-            | Self::Column(db, _, _)
-            | Self::Index(db, _, _)
-            | Self::Constraint(db, _, _, _) => db,
-        }
-    }
-
-    fn drop_sql(&self, engine: DatabaseEngine) -> Option<String> {
-        let pair = |db: &str, name: &str| engine.qualified_name(db, name);
-        let quote_ident = |name: &str| engine.quote_identifier(name);
-        if !engine.is_mysql_family() {
-            match self {
-                Self::Database(_) | Self::Procedure(..) | Self::Function(..) | Self::Event(..) => {
-                    return None;
-                }
-                Self::Trigger(..) if engine == DatabaseEngine::Postgres => return None,
-                Self::Index(db, _, name) => return Some(format!("DROP INDEX {};", pair(db, name))),
-                Self::Constraint(db, table, name, _) => {
-                    return (engine == DatabaseEngine::Postgres).then(|| {
-                        format!(
-                            "ALTER TABLE {} DROP CONSTRAINT {};",
-                            pair(db, table),
-                            quote_ident(name)
-                        )
-                    });
-                }
-                _ => {}
-            }
-        }
-        Some(match self {
-            Self::Database(db) => format!("DROP DATABASE {};", quote_ident(db)),
-            Self::Table(db, name) => format!("DROP TABLE {};", pair(db, name)),
-            Self::View(db, name) => format!("DROP VIEW {};", pair(db, name)),
-            Self::Trigger(db, name) => format!("DROP TRIGGER {};", pair(db, name)),
-            Self::Function(db, name) => format!("DROP FUNCTION {};", pair(db, name)),
-            Self::Procedure(db, name) => format!("DROP PROCEDURE {};", pair(db, name)),
-            Self::Event(db, name) => format!("DROP EVENT {};", pair(db, name)),
-            Self::Column(db, table, name) => format!(
-                "ALTER TABLE {} DROP COLUMN {};",
-                pair(db, table),
-                quote_ident(name)
-            ),
-            Self::Index(db, table, name) if name == "PRIMARY" => {
-                format!("ALTER TABLE {} DROP PRIMARY KEY;", pair(db, table))
-            }
-            Self::Index(db, table, name) => format!(
-                "ALTER TABLE {} DROP INDEX {};",
-                pair(db, table),
-                quote_ident(name)
-            ),
-            Self::Constraint(db, table, name, kind) => {
-                let clause = match kind.as_str() {
-                    "PRIMARY KEY" => "DROP PRIMARY KEY".to_owned(),
-                    "UNIQUE" => format!("DROP INDEX {}", quote_ident(name)),
-                    "FOREIGN KEY" => format!("DROP FOREIGN KEY {}", quote_ident(name)),
-                    "CHECK" => {
-                        format!("DROP {} {}", engine.drop_check_keyword(), quote_ident(name))
-                    }
-                    _ => return None,
-                };
-                format!("ALTER TABLE {} {clause};", pair(db, table))
-            }
-        })
-    }
-}
+pub(super) use harbor_core::explorer::Object;
 
 pub(super) fn menu(
     menu: PopupMenu,
@@ -125,9 +23,7 @@ pub(super) fn menu(
     let Some(engine) = engine else {
         return menu;
     };
-    if (engine.is_mysql_family() && alter::available(&object))
-        || (!engine.is_mysql_family() && matches!(object, Object::Table(..) | Object::Column(..)))
-    {
+    if harbor_core::explorer::alter::can_alter(&object, engine) {
         let target = object.clone();
         menu = menu.separator().item(
             item(
@@ -143,17 +39,17 @@ pub(super) fn menu(
         return menu;
     };
     menu = menu.separator();
-    if let Object::Table(db, table) = &object {
-        let (label, command) = if engine == DatabaseEngine::Sqlite {
-            ("Delete all rows…", "DELETE FROM")
+    if let Some(sql) = object.clear_rows_sql(engine) {
+        let label = if engine.capabilities().truncate_table {
+            "Truncate table…"
         } else {
-            ("Truncate table…", "TRUNCATE TABLE")
+            "Delete all rows…"
         };
-        let sql = format!("{command} {};", engine.qualified_name(db, table));
+
         let target = object.clone();
         menu = menu.item(
             item(owner, label, IconName::Eraser, move |this, window, cx| {
-                this.confirm_action(target.clone(), sql.clone(), window, cx)
+                this.confirm_action(target.clone(), sql.clone(), false, window, cx)
             })
             .danger()
             .disabled(busy),
@@ -165,7 +61,7 @@ pub(super) fn menu(
             format!("Drop {kind}…"),
             IconName::Trash,
             move |this, window, cx| {
-                this.confirm_action(object.clone(), drop_sql.clone(), window, cx)
+                this.confirm_action(object.clone(), drop_sql.clone(), true, window, cx)
             },
         )
         .danger()
@@ -178,10 +74,11 @@ impl Explorer {
         &mut self,
         object: Object,
         sql: String,
+        dropping: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.selecting || self.locked || !self.connect_allowed {
+        if self.selecting || self.locked || !self.mutations_allowed {
             return;
         }
         let Some(connection) = self.connection.as_ref().cloned() else {
@@ -195,8 +92,6 @@ impl Explorer {
         let title = "Execute this statement?";
         let detail =
             format!("{sql}\n\nThis cannot be undone and may commit the current transaction.");
-        let dropped_database =
-            matches!(&object, Object::Database(_)) && sql.starts_with("DROP DATABASE ");
         let answer = crate::components::confirm(window, title, Some(&detail), "Execute", cx);
         cx.spawn_in(window, async move |owner, cx| {
             let confirmed = answer.await;
@@ -264,7 +159,7 @@ impl Explorer {
                                 }
                                 if succeeded {
                                     if let Object::Database(db) = &object
-                                        && dropped_database
+                                        && dropping
                                     {
                                         if let Some(current) = this.connection.as_mut() {
                                             Arc::make_mut(&mut current.info)
@@ -273,15 +168,19 @@ impl Explorer {
                                         }
                                         this.catalogs.remove(db);
                                     } else {
-                                        let database =
-                                            if connection.info.engine == DatabaseEngine::Postgres {
-                                                connection
-                                                    .database
-                                                    .as_deref()
-                                                    .unwrap_or(object.database())
-                                            } else {
-                                                object.database()
-                                            };
+                                        let database = if connection
+                                            .info
+                                            .engine
+                                            .capabilities()
+                                            .separate_schema
+                                        {
+                                            connection
+                                                .database
+                                                .as_deref()
+                                                .unwrap_or(object.database())
+                                        } else {
+                                            object.database()
+                                        };
                                         this.load(database.to_owned(), false, cx);
                                     }
                                 }
@@ -335,39 +234,5 @@ mod tests {
             );
         })
         .unwrap();
-    }
-
-    #[test]
-    fn statements_quote_identifiers_and_use_constraint_type() {
-        assert_eq!(
-            Object::Column("d`b".into(), "t".into(), "c`x".into())
-                .drop_sql(DatabaseEngine::MySql)
-                .unwrap(),
-            "ALTER TABLE `d``b`.`t` DROP COLUMN `c``x`;"
-        );
-        let check = Object::Constraint("db".into(), "t".into(), "ck".into(), "CHECK".into());
-        assert_eq!(
-            check.drop_sql(DatabaseEngine::MySql).unwrap(),
-            "ALTER TABLE `db`.`t` DROP CHECK `ck`;"
-        );
-        assert_eq!(
-            check.drop_sql(DatabaseEngine::MariaDb).unwrap(),
-            "ALTER TABLE `db`.`t` DROP CONSTRAINT `ck`;"
-        );
-        assert_eq!(
-            check.drop_sql(DatabaseEngine::Postgres).unwrap(),
-            r#"ALTER TABLE "db"."t" DROP CONSTRAINT "ck";"#
-        );
-        assert!(check.drop_sql(DatabaseEngine::Sqlite).is_none());
-        assert_eq!(
-            Object::Index("main".into(), "t".into(), "a\"b".into())
-                .drop_sql(DatabaseEngine::Sqlite)
-                .unwrap(),
-            r#"DROP INDEX "main"."a""b";"#
-        );
-        assert!(!alter::available(&Object::Trigger(
-            "db".into(),
-            "tr".into()
-        )));
     }
 }

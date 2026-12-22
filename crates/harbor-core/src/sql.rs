@@ -1,3 +1,4 @@
+pub mod console;
 use crate::error::DatabaseError;
 
 pub fn quote_standard_identifier(name: &str) -> String {

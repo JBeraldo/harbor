@@ -3,10 +3,13 @@ mod database;
 mod events;
 pub(crate) use events::Event;
 mod files;
+mod navigation;
 mod persistence;
 mod policy;
 use harbor_core::session::{Decision, TransactionCommand};
 mod session;
+mod sources;
+use sources::{Source, SourceId};
 mod view;
 
 use crate::{
@@ -17,13 +20,15 @@ use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, KeyBinding, PromptLevel, Window,
     component::input::{InputEvent, InputState},
 };
-use session::{Document, Layout, Session};
+use session::{Document, Layout, SavedSource, Session};
 use std::path::PathBuf;
 use uuid::Uuid;
 
 gpui_kit::actions!(
     harbor,
     [
+        TableBack,
+        TableForward,
         QuickOpen,
         OpenSql,
         SaveSql,
@@ -39,6 +44,24 @@ gpui_kit::actions!(
 pub fn bind_keys(cx: &mut App) {
     crate::console::bind_keys(cx);
     cx.bind_keys([
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-["
+            } else {
+                "ctrl-["
+            },
+            TableBack,
+            Some("Harbor"),
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-]"
+            } else {
+                "ctrl-]"
+            },
+            TableForward,
+            Some("Harbor"),
+        ),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-p"
@@ -132,7 +155,7 @@ pub fn set_macos_menus(cx: &mut App) {
     };
 
     gpui_kit::actions!(harbor, [Quit, ShowQueryHistory]);
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| request_quit(cx));
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
     cx.on_action(|_: &NewWindow, cx| open_workspace(false, cx));
     cx.on_action(|_: &NewConsole, cx| dispatch(cx, Event::NewConsole(String::new())));
@@ -178,6 +201,57 @@ pub fn set_macos_menus(cx: &mut App) {
     ]);
 }
 
+#[derive(Default)]
+struct QuitState(bool);
+impl gpui::Global for QuitState {}
+
+pub(crate) fn init_quit(cx: &mut App) {
+    cx.set_global(QuitState::default());
+}
+
+fn cancel_quit(cx: &mut App) {
+    if cx.try_global::<QuitState>().is_some() {
+        cx.global_mut::<QuitState>().0 = false;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn request_quit(cx: &mut App) {
+    cx.global_mut::<QuitState>().0 = true;
+    close_next_for_quit(cx);
+}
+
+pub(crate) fn close_next_for_quit(cx: &mut App) {
+    if !cx.try_global::<QuitState>().is_some_and(|state| state.0) {
+        return;
+    }
+    let Some(handle) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
+        cx.quit();
+        return;
+    };
+    cx.defer(move |cx| {
+        let result = handle.update(cx, |root, window, cx| {
+            use gpui_kit::component::WindowExt;
+            if window.has_active_dialog(cx) {
+                cancel_quit(cx);
+                return;
+            }
+            if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+                && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
+            {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.handle(Event::CloseWindow, window, cx)
+                });
+            } else {
+                cancel_quit(cx);
+            }
+        });
+        if result.is_err() {
+            cancel_quit(cx);
+        }
+    });
+}
+
 #[cfg(target_os = "macos")]
 fn dispatch(cx: &mut App, event: Event) {
     let Some(window) = cx.active_window() else {
@@ -205,10 +279,12 @@ mod tabs;
 use tabs::{CloseTabs, Tab};
 
 pub struct Workspace {
-    explorer: Entity<Explorer>,
-    connection: Option<Connection>,
-    known: bool,
+    table_focus: gpui::FocusHandle,
+    sources: std::collections::BTreeMap<SourceId, Source>,
+    explorer_search: Entity<InputState>,
     tabs: Vec<Tab>,
+    // Original positions for table tabs awaiting reconnection.
+    restore_order: Vec<String>,
     tab_scroll: gpui::ScrollHandle,
     last_visible_tab: String,
     active: String,
@@ -219,8 +295,6 @@ pub struct Workspace {
     // Recovery must outlive the last workspace layout, which may be a different profile.
     waiting_drafts: std::collections::BTreeMap<String, crate::tables::RowDraft>,
     session_path: Option<PathBuf>,
-    pending: Option<Session>,
-    database_busy: bool,
     file_busy: bool,
     prompting: bool,
     renaming: Option<Entity<InputState>>,
@@ -231,39 +305,38 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(primary: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let path = primary.then(|| config_dir().join("workspace-gpui.json"));
-        let mut status = "Ready".to_string();
-        let mut restored =
-            path.as_deref()
-                .filter(|p| p.exists())
-                .and_then(|p| match Session::load(p) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        status = format!("Could not restore workspace: {e}");
-                        None
-                    }
-                });
-        let explorer = cx.new(|cx| Explorer::new(window, cx));
-        explorer.update(cx, |e, _| {
-            if !primary {
-                e.skip_startup();
-            } else if let Some(s) = &restored
-                && !s.profile_id.is_empty()
-            {
-                e.prefer_profile(s.profile_id.clone());
-            }
-        });
-        Self::listen(&explorer, window, cx);
         if !primary {
+            return Self::from_session(None, None, "Ready".into(), window, cx);
+        }
+        Self::open_primary(config_dir().join("workspace-gpui.json"), window, cx)
+    }
+
+    fn open_primary(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (path, restored, status) = Session::open(path);
+        Self::from_session(Some(path), restored, status, window, cx)
+    }
+
+    fn from_session(
+        path: Option<PathBuf>,
+        mut restored: Option<Session>,
+        status: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let primary = path.is_some();
+        if !primary && restored.is_none() {
             cx.defer_in(window, |this, window, cx| {
                 this.handle(Event::Manage, window, cx)
             });
         }
         let mut this = Self {
-            explorer,
-            connection: None,
-            known: true,
+            sources: Default::default(),
+            table_focus: cx.focus_handle(),
+            explorer_search: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Search databases, tables and views")
+            }),
             tabs: Vec::new(),
+            restore_order: Vec::new(),
             tab_scroll: gpui::ScrollHandle::new(),
             last_visible_tab: String::new(),
             active: String::new(),
@@ -279,8 +352,6 @@ impl Workspace {
                 .unwrap_or_default(),
             recover: restored.as_ref().is_some_and(|s| s.recover),
             session_path: path,
-            pending: None,
-            database_busy: false,
             file_busy: false,
             prompting: false,
             renaming: None,
@@ -288,23 +359,24 @@ impl Workspace {
             status,
             saves: Default::default(),
         };
-        if let Some(state) = &mut restored {
-            let initial = state
-                .documents
-                .iter()
-                .find(|d| d.draft.is_some())
-                .map(|d| d.id.clone())
-                .unwrap_or_else(|| state.active.clone());
-            for mut doc in std::mem::take(&mut state.documents) {
-                let sql = doc.draft.take().unwrap_or_else(|| doc.saved.clone());
-                this.add_document(doc, sql, window, cx);
+        let id = this.add_source(primary, window, cx);
+        if let Some(state) = restored {
+            if primary && !state.current.profile_id.is_empty() {
+                this.sources[&id].explorer.update(cx, |e, _| {
+                    e.prefer_profile(state.current.profile_id.clone())
+                });
             }
-            if this.tabs.iter().any(|tab| tab.id() == initial) {
-                this.active = initial;
+            let order = state.tab_order;
+            for other in state.other_sources {
+                let other_id = this.add_source(false, window, cx);
+                this.restore_source(other_id, other, window, cx);
             }
-            this.pending = restored;
+            this.restore_source(id, state.current, window, cx);
+            this.sort_tabs(&order);
+            this.restore_order = order;
+            this.sync_controls(cx);
         } else {
-            this.new_console(String::new(), None, window, cx);
+            this.new_console(id, String::new(), window, cx);
         }
         if primary {
             cx.on_app_quit(|this, cx| this.flush_on_quit(cx)).detach();
@@ -321,10 +393,16 @@ impl Workspace {
         self.tabs.iter().find(|t| t.id() == self.active)
     }
     fn busy(&self, cx: &App) -> bool {
-        self.activity(cx).busy()
+        self.activities(cx).values().any(|activity| activity.busy())
     }
+    fn editing(&self, cx: &App) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| matches!(t, Tab::Table{view, ..} if view.read(cx).editing()))
+    }
+
     fn may_switch(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.activity(cx).editing {
+        if self.editing(cx) {
             self.status = "Finish the current cell edit before switching tabs.".into();
             cx.notify();
             return false;

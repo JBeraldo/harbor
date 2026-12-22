@@ -227,7 +227,7 @@ impl Render for Inspector {
                     )
                     .when(self.editable, |bar| {
                         bar.child(
-                            action_icon("edit-json", "Edit JSON", IconName::Pencil)
+                            action_icon("edit-json", "Edit value", IconName::Pencil)
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(EditInspector))),
                         )
                     })

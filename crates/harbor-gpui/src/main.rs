@@ -156,6 +156,7 @@ fn open_workspace(primary: bool, cx: &mut App) {
 fn init(cx: &mut App) {
     gpui_kit::init(cx);
     appearance::init(cx);
+    workspace::init_quit(cx);
     workspace::bind_keys(cx);
     #[cfg(target_os = "macos")]
     workspace::set_macos_menus(cx);
@@ -169,6 +170,8 @@ fn main() {
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
+                } else {
+                    workspace::close_next_for_quit(cx);
                 }
             })
             .detach();

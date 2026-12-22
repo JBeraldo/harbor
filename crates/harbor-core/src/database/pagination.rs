@@ -78,8 +78,8 @@ pub(crate) fn filter_table_page(
 
 #[derive(Deserialize, Serialize)]
 pub struct PageCursor {
-    order: Vec<(String, bool)>,
-    values: Vec<SqlValue>,
+    pub(super) order: Vec<(String, bool)>,
+    pub(super) values: Vec<SqlValue>,
 }
 
 impl PageCursor {
@@ -189,6 +189,7 @@ pub fn read_table_page(
 
     // Match the binary protocol used by the locked read when verifying row versions.
     let mut result = connection.exec_iter(&sql, mysql::Params::Positional(parameters))?;
+    let mut budget = super::TABLE_PAGE_BYTES;
     let (results, boundary) = collect_result_set(
         result.iter().ok_or("Query returned no results")?,
         Some(PageRows {
@@ -197,7 +198,7 @@ pub fn read_table_page(
             cursor_order,
         }),
         &mut None,
-        None,
+        &mut budget,
     )?;
     let next_cursor = boundary.map(|values| PageCursor {
         order: cursor_order

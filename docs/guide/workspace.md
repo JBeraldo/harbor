@@ -15,6 +15,27 @@ changes** after staging. Existing rows need a primary key to edit, duplicate
 or delete them. If another writer has changed a row, refresh the grid and
 reapply the edit. SQL you run in the console executes immediately.
 
+## Work with multiple connections
+
+Open **Connection Manager** at the bottom of the sidebar and choose **Save
+and connect** for each profile. Each connection appears as a root in the shared Explorer and gets its own SQL
+console. The search field filters all connection roots. Tabs from all connections share the tab bar, with the
+connection name below each tab title. Double-click the same table in two
+roots to open separate grids. To compare them, right-click the second
+tab and choose **Open beside active table** while viewing the first.
+
+Use the pencil beside a connection root to open a console for that connection.
+The **+** next to the tabs, Quick Open and transaction buttons use the active
+tab’s connection. You can switch tabs and run SQL on another connection
+while a query is running. Use the power button beside a root to disconnect
+just that connection. Unsaved SQL stays available offline.
+
+When the primary window reopens, Harbor tries to reconnect the last active
+profile. Other consoles reopen offline. Connect their profiles through
+Connection Manager to restore matching table tabs. Harbor loads a restored
+table’s rows or definition when you first display it, including beside another
+table. Saved row drafts stay attached while the tab is in the background.
+
 ## Find, filter and copy rows
 
 Press **⌘P** on macOS or **Ctrl+P** elsewhere to open a table or view.
@@ -38,6 +59,41 @@ name, so check the destination database and schema before running it.
 Harbor declines SQL copies that include truncated values or staged rows.
 
 
+## Inspect a record
+
+Select a row and click **Record view** next to Refresh. The sidebar lists
+all columns, including hidden ones, with their types and values. Drag its
+inner edge to resize it. Use the arrows to step through matching rows on
+the current page. The sidebar sits opposite the Explorer.
+
+Use the pencil to edit a field, then choose **Stage edit** or **Set NULL**.
+Highlighted fields have a revert button. **Apply** and **Discard** affect all
+staged changes in the table. Primary keys, generated columns and binary
+values remain read-only. For a truncated value, open the inspector first
+to load the full value when available.
+
+Expand a JSON field to browse its tree or switch to formatted or raw text.
+Close the inspector to return to the record.
+
+## Navigate table history
+
+**Rows per page** sets a maximum. Wide rows can fill the 8 MiB table preview
+budget sooner. **Next** continues after the last displayed row and **Previous**
+returns to the prior page. The budget does not limit table exports.
+
+Use the arrows next to the tabs, **⌘[** and **⌘]** on macOS, or **Ctrl+[**
+and **Ctrl+]** elsewhere. For example, follow a foreign key from an order to
+its customer, then follow the customer's address. Press Back twice to
+return to the orders grid with its previous selection and scroll position.
+
+History is separate for each connection. Back and Forward also revisit
+applied filters, sort orders and pages. These steps read the database
+again, so rows may have changed. Harbor looks for selected primary keys
+on the restored page and uses row positions for tables without keys.
+Apply or discard staged edits before navigating to a different page in
+the same tab. A new navigation clears Forward. Closed tabs are skipped
+and disconnecting clears the history.
+
 ## What you can do
 
 | Workspace | Features |
@@ -52,6 +108,10 @@ Harbor declines SQL copies that include truncated values or staged rows.
 
 Use **Save SQL** or the Save shortcut to save the active console to a file;
 **Open SQL file** opens it again. Query history remains available separately.
+In **Query history** (Ctrl+Alt+E), choose **Insert** to paste at the cursor
+or replace selected text. **Replace** overwrites the whole editor. **New tab**
+opens the query on the current console’s connection. None of these actions
+runs the query.
 
 Queries saved with older versions remain in `saved-queries.json` in Harbor’s
 configuration directory (`~/.config/io.jberaldo.harbor` on Linux). They are
@@ -72,8 +132,19 @@ To recover changes, reconnect to the same profile, endpoint and account and
 open the original table. Choose **Review changes** or **Discard**. Harbor
 never applies a recovered draft automatically. Verify whether an earlier
 commit succeeded, especially for inserts, before choosing **Apply**.
-Turning off table recovery clears stored table drafts, including those from
-other profiles.
+When the same table has drafts from multiple connections, reconnect each
+original tab to recover its own draft. If Harbor cannot identify a unique
+draft, it leaves the saved drafts unopened.
+Turning off table recovery clears table drafts from the active workspace
+file, including drafts from other profiles.
+
+If Harbor cannot read `workspace-gpui.json` or it was written in a newer
+format, Harbor keeps that file intact. Check the status bar for the path
+used for new saves, normally `workspace-gpui.recovery.json`. Harbor reopens
+that file while the original remains unreadable. If only the layout is
+invalid, Harbor can recover your tabs and enabled drafts using the default
+layout. Preserved files may still contain unencrypted drafts even after you
+turn recovery off.
 
 
 ## Session controls
@@ -82,14 +153,19 @@ With a SQL console active, hover the transaction icons in the top toolbar
 to see the session state and actions. Use the play icon to begin, the undo
 arrow to roll back and the checkmark to commit. An amber clock means a
 transaction is open. An amber alert means Harbor cannot verify its state.
-All consoles in a workspace share one transaction.
+All consoles on the same connection share one transaction. Each additional
+connection has its own transaction, even for the same profile.
 Refresh open grids after a commit or rollback. Grid **Apply** and CSV
 imports commit independently. A console rollback cannot undo them.
-Harbor blocks connection changes while it detects an active transaction.
+Commit or roll back an active transaction before disconnecting.
+On PostgreSQL, a red alert means the transaction failed. Harbor disables
+**Commit** because PostgreSQL would roll back the changes. Choose **Rollback**
+to discard the transaction. If you set a savepoint before the error, run
+`ROLLBACK TO SAVEPOINT savepoint_name` to keep earlier work and continue.
 On MySQL, missing Performance Schema privileges or disabled transaction
 instrumentation may leave the state unknown. Harbor then disables Begin
 to avoid implicitly committing earlier work. Harbor asks for confirmation
-before disconnecting or switching connections when the state is unknown.
+before disconnecting when the state is unknown.
 You can still use SQL directly.
 
 In Connection Manager, **Production** labels the workspace and asks for

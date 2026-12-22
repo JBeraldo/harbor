@@ -79,6 +79,10 @@ pub(crate) trait Driver: Send + Sync {
     fn query_timeout(&self) -> Duration;
     fn connection_lost(&self, error: &DatabaseError) -> bool;
     fn transaction_sql(&self, command: TransactionCommand) -> &'static str;
+    /// Some servers accept COMMIT as a rollback in a failed transaction.
+    fn starts_with_commit(&self, _sql: &str) -> bool {
+        false
+    }
     fn read_only_query(&self, sql: &str) -> bool;
     fn streamable_query(&self, sql: &str) -> Result<bool, DatabaseError>;
     fn preserves_schema(&self, sql: &str) -> bool;

@@ -112,6 +112,10 @@ impl Catalog {
 }
 
 impl DatabaseSession {
+    pub fn completion_generation(&self) -> u64 {
+        self.catalog.generation.load(Ordering::Acquire)
+    }
+
     pub fn explorer_properties<'a>(
         &self,
         kind: &str,

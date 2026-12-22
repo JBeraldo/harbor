@@ -126,13 +126,20 @@ impl TableView {
         panel: &ChangePanel,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let back = btn("back-to-table", "Back to table")
-            .disabled(self.busy())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.error.clear();
-                this.panel = None;
-                this.changed(cx);
-            }));
+        let back = btn(
+            "back-to-table",
+            if self.record_editor() {
+                "Cancel"
+            } else {
+                "Back to table"
+            },
+        )
+        .disabled(self.busy())
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.error.clear();
+            this.panel = None;
+            this.changed(cx);
+        }));
         let content = v_flex().flex_1().min_h_0().p_3().gap_3();
         match panel {
             ChangePanel::Cell(form) => {
@@ -140,7 +147,7 @@ impl TableView {
                 let label = if form.json { "Edit JSON" } else { "Edit cell" };
                 let column = self.data.as_ref().map_or("", |d| &d.columns[c]);
                 content
-                    .child(format!("{label} · {column}"))
+                    .child(div().truncate().child(format!("{label} · {column}")))
                     .child(
                         div()
                             .flex_1()
@@ -148,7 +155,7 @@ impl TableView {
                             .child(Textarea::new(&form.input).h(relative(1.)).aria_label(label)),
                     )
                     .child(
-                        row()
+                        row().flex_wrap()
                             .child(back)
                             .when(form.nullable, |v| {
                                 v.child(btn("set-null", "Set NULL").on_click(

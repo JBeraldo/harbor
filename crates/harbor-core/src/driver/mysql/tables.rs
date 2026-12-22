@@ -11,12 +11,9 @@ impl Tables for Live {
         let metadata = self
             .table_metadata
             .get(&mut self.conn, db, page.table, refresh)?;
+        let offset = page.offset;
         match database::read_table_page(&mut self.conn, metadata, page) {
-            Ok((results, cursor)) => Ok(TablePage {
-                metadata: metadata.clone(),
-                results,
-                cursor,
-            }),
+            Ok((results, cursor)) => TablePage::new(offset, metadata.clone(), results, cursor),
             Err(error) => {
                 self.table_metadata.clear();
                 Err(error)

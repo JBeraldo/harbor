@@ -25,6 +25,7 @@ use harbor_core::{
     database::{CellFilter, FilterOp, QueryResults, RowChange, SqlValue},
     table::{metadata::TableMetadata, row_ops::generated},
 };
+pub(crate) use selection::GridPosition;
 use selection::Selection;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -70,6 +71,7 @@ struct Rows {
     sort: Option<(usize, bool)>,
     changes: HashMap<usize, RowChange>,
     selection: Selection,
+    restoring: Option<Selection>,
     click: Option<(usize, usize, Modifiers)>,
 }
 
@@ -163,6 +165,7 @@ impl Grid {
                     widths: HashMap::new(),
                     sort: None,
                     selection: Selection::default(),
+                    restoring: None,
                     click: None,
                 },
                 window,
@@ -442,7 +445,7 @@ impl Grid {
     }
 }
 
-fn row_identity(data: &QueryResults, row: usize) -> bool {
+pub(crate) fn row_identity(data: &QueryResults, row: usize) -> bool {
     !data.primary_key_columns.is_empty()
         && data
             .row_keys

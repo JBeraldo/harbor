@@ -8,13 +8,18 @@ pub(super) enum Operation {
 impl Workspace {
     fn database_busy(
         &mut self,
+        source: SourceId,
         busy: bool,
         message: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.database_busy = busy;
-        self.status = message;
+        self.sources.get_mut(&source).unwrap().database_busy = busy;
+        self.status = if self.sources.len() > 1 {
+            format!("{} · {message}", self.source_label(source))
+        } else {
+            message
+        };
         self.handle(Event::ActivityChanged, window, cx);
     }
 
@@ -24,10 +29,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy(cx) || self.prompting {
+        let source = self.active_source();
+        if self.activity_for(source, cx).busy() || self.prompting {
             return;
         }
-        let Some(conn) = self.connection.clone() else {
+        let Some(conn) = self.sources[&source].connection.clone() else {
             return;
         };
         let session = conn.session;
@@ -35,7 +41,7 @@ impl Workspace {
         if !command.allowed(session.policy()) {
             return;
         }
-        self.database_busy(true, format!("{sql}…"), window, cx);
+        self.database_busy(source, true, format!("{sql}…"), window, cx);
         crate::background::run(
             window,
             cx,
@@ -49,25 +55,27 @@ impl Workspace {
                     Ok(()) => format!("{sql} completed · Refresh open tables"),
                     Err(e) => e.to_string(),
                 };
-                this.database_busy(false, message, w, cx);
+                this.database_busy(source, false, message, w, cx);
             },
         );
     }
 
     pub(super) fn database_file(
         &mut self,
+        source: SourceId,
         operation: Operation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let activity = self.activity(cx);
+        let activity = self.activity_for(source, cx);
         if activity.busy() || activity.table_dirty() || self.prompting {
             return;
         }
-        let Some(conn) = self.connection.clone() else {
+        let Some(conn) = self.sources[&source].connection.clone() else {
             return;
         };
-        let sqlite = conn.info.engine == harbor_core::connection::DatabaseEngine::Sqlite;
+        let sqlite = conn.info.engine.capabilities().backup
+            == harbor_core::capabilities::BackupFormat::SqliteFile;
         let (db, restore, options) = match operation {
             Operation::Backup(db, options) => (db, false, options),
             Operation::Restore => {
@@ -80,7 +88,7 @@ impl Workspace {
         if restore && conn.session.policy().restore == Decision::Block {
             return;
         }
-        self.database_busy(true, "Choosing backup file…".into(), window, cx);
+        self.database_busy(source, true, "Choosing backup file…".into(), window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let dialog = rfd::AsyncFileDialog::new();
             let dialog = if sqlite {
@@ -173,7 +181,7 @@ impl Workspace {
                     };
                 }
             }
-            let _ = this.update_in(cx, |this, w, cx| this.database_busy(false, status, w, cx));
+            let _ = this.update_in(cx, |this, w, cx| this.database_busy(source, false, status, w, cx));
         })
         .detach();
     }

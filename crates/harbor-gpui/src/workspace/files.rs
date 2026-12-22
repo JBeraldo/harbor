@@ -1,6 +1,35 @@
 use super::*;
 use std::path::Path;
 
+fn write_sql_atomically(path: &Path, sql: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let target = if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        path.canonicalize()?
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let permissions = match std::fs::metadata(&target) {
+        Ok(m) => Some(m.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    if let Some(permissions) = permissions {
+        file.as_file().set_permissions(permissions)?;
+    }
+    file.write_all(sql.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&target).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or_default()
@@ -26,6 +55,7 @@ impl Workspace {
         if self.file_busy || !self.may_switch(cx) {
             return;
         }
+        let source = self.active_source();
         self.file_busy = true;
         self.sync_controls(cx);
         cx.notify();
@@ -56,6 +86,7 @@ impl Workspace {
                         let name = file_name(&path);
                         this.status = format!("Opened {name}");
                         this.add_document(
+                            source,
                             Document {
                                 id: Uuid::new_v4().to_string(),
                                 name,
@@ -140,7 +171,7 @@ impl Workspace {
                 let snapshot = owner.update_in(cx, |this, _, cx| this.sql_snapshot(&id, cx)).ok().flatten();
                 if let Some(snapshot) = snapshot {
                     result = Some(cx.background_spawn(async move {
-                        std::fs::write(&path, &snapshot).map(|()| (path, snapshot))
+                        write_sql_atomically(&path, &snapshot).map(|()| (path, snapshot))
                     }).await);
                 }
                 break;
@@ -169,7 +200,7 @@ impl Workspace {
         .detach();
     }
 
-    fn sql_snapshot(&self, id: &str, cx: &App) -> Option<String> {
+    pub(super) fn sql_snapshot(&self, id: &str, cx: &App) -> Option<String> {
         match self.tabs.iter().find(|tab| tab.id() == id)? {
             Tab::Sql { view, .. } => Some(view.read(cx).editor.read(cx).value().to_string()),
             Tab::Table { .. } => None,
@@ -215,6 +246,29 @@ mod tests {
     use super::*;
     use gpui_kit::{TestAppContext, base::Root};
 
+    #[test]
+    fn atomic_sql_save_preserves_permissions_and_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("query.sql");
+        std::fs::write(&target, "old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let link = directory.path().join("link.sql");
+            symlink(&target, &link).unwrap();
+            write_sql_atomically(&link, "new").unwrap();
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(
+                target.metadata().unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+        #[cfg(not(unix))]
+        write_sql_atomically(&target, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "new");
+    }
+
     #[gpui_kit::test]
     async fn saving_an_existing_file_writes_sql_and_marks_that_snapshot_saved(
         cx: &mut TestAppContext,
@@ -237,7 +291,7 @@ mod tests {
             window.render_frame(cx);
             window.close_all_dialogs(cx);
             workspace.update(cx, |this, cx| {
-                let Tab::Sql { doc, view } = this.tabs.first_mut().unwrap() else {
+                let Tab::Sql { doc, view, .. } = this.tabs.first_mut().unwrap() else {
                     panic!("expected console")
                 };
                 doc.path = Some(path.clone());
@@ -288,7 +342,7 @@ mod tests {
                     .editor
                     .clone()
                     .update(cx, |editor, cx| editor.set_value("SELECT 1", window, cx));
-                this.new_console("SELECT 2".into(), None, window, cx);
+                this.new_console(this.active_source(), "SELECT 2".into(), window, cx);
                 let Tab::Sql { view, .. } = this.tabs.iter().find(|tab| tab.id() == first).unwrap()
                 else {
                     unreachable!()

@@ -257,7 +257,7 @@ impl Console {
             return;
         };
         let sql = self.selected_sql(cx);
-        if !conn.session.streamable_query(&sql) {
+        if !conn.info.engine.capabilities().query_export || !conn.session.streamable_query(&sql) {
             return self.warn("Choose one read-only SELECT or WITH query.", cx);
         }
         let safe = self.spreadsheet_safe;

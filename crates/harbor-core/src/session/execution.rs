@@ -54,6 +54,14 @@ impl Query {
             );
         }
         let mut live = self.session.lock()?;
+        if self.session.transaction().failed
+            && (matches!(command, Some(TransactionCommand::Commit))
+                || self.session.driver.starts_with_commit(sql))
+        {
+            return Err(DatabaseError::Transaction(
+                "Cannot commit a failed transaction. Roll back or return to a savepoint first.",
+            ));
+        }
         if command.is_some_and(|cmd| !cmd.allowed(self.session.policy())) {
             return Err(DatabaseError::Transaction(
                 "Transaction command unavailable in the current session state.",

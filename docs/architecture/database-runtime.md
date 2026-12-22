@@ -57,8 +57,12 @@ Table DDL previews reconstruct columns and constraints from the catalogs.
 View definitions use `pg_get_viewdef`.
 
 The transaction probe compares the server's transaction and statement start
-times in a separate simple query. A failed transaction returns SQLSTATE
-`25P02` and stays active until the user ends it. Read-only profiles request
+times in a separate simple query. SQLSTATE `25P02` marks a transaction as
+active and failed. PostgreSQL accepts COMMIT in that state but rolls back.
+The session therefore blocks Commit under the interactive lock, keeps
+Rollback available and refreshes the state after savepoint recovery.
+Interactive reads and exports also refresh state during a transaction
+because a failed read can abort it. Read-only profiles request
 `default_transaction_read_only` at login and restrict console input to one
 recognized read. Unknown functions and ambiguous quoting fail that check.
 
@@ -78,7 +82,7 @@ the connection's interrupt handle for cancellation. Read-only profiles
 combine read-only open flags, SQLite's `query_only` setting and a single-read
 SQL policy. Writable connections enable foreign keys by default.
 
-The table browser uses quoted identifiers, bound values and offset pagination.
+The table browser uses quoted identifiers, bound values and keyset or offset pagination.
 The grid binds primary keys with their original storage classes and checks
 a digest of each complete row inside an immediate transaction. Grid writes
 and CSV batches refuse to start while the console has an open transaction.
@@ -134,7 +138,13 @@ cancellation and connection loss. Live protocol behavior needs separate tests.
    and exports by backend capabilities. Exercise each enabled path against
    a real disposable database, including cancellation and stale drafts.
 
-## Keep one interactive connection per workspace
+## Share one interactive connection per session
+
+A window may host several database sessions. Each Explorer instance owns
+a distinct source identity shared by its tabs and event subscriptions.
+The workspace uses that identity to route background completions, scope
+activity locks and distinguish tables with identical names. Window close
+checks every session. Profile IDs can repeat across live connections.
 
 A console, a table read and a table export must see the same uncommitted rows,
 current database and session variables. Harbor serializes these operations on
@@ -183,17 +193,73 @@ as tab restores, long queries and cancellation.
 ## Limit reloadable caches
 
 The explorer estimates catalog payloads on its background reader. Above
-16 MiB per workspace it evicts the oldest collapsed or hidden catalogs
+16 MiB per explorer it evicts the oldest collapsed or hidden catalogs
 first. The current database, open visible databases and in-flight loads
 remain resident, so this is a soft limit. Search temporarily suspends
 eviction. Object search covers loaded catalogs. Expanding an evicted
 database reloads its objects.
 
+## Restore and page through large tables
+
+On reconnect, the workspace restores tab order and attaches recovered edits
+before a table starts its first read. Rendering a restored table requests
+its data or definition once. Hidden tables keep their filters and drafts
+without queueing reads on the interactive connection. A failed first read
+leaves the error visible until the user retries.
+
+Each table page has an estimated 8 MiB budget independent of the console
+batch setting. The drivers charge retained cell buffers, flags, row overhead,
+keys and row versions. This estimate excludes metadata, allocator overhead,
+temporary protocol data and grid rendering. A single row that exceeds the
+budget produces an error. Exports continue to stream the whole selection.
+
+All drivers read up to one extra row. When a page fills, `TablePage.next_offset`
+advances by the number of retained rows. A cursor uses the last retained row.
+The grid records short page boundaries separately so Previous and workspace
+history can restore the page even after its cursor has expired.
+
+[SQLite and PostgreSQL](../../crates/harbor-core/src/database/keyset.rs)
+can seek on non-null orders with a primary key as the final tie breaker.
+SQLite requires a rowid alias or binary collation on the primary key.
+PostgreSQL uses native integer, text, UUID and boolean ordering. Nullable
+keys, incomplete boundary values and unsupported orders fall back to
+offsets. MySQL and MariaDB use the existing indexed binary protocol path.
+Stable traversal assumes the data and sort order remain unchanged.
+
 Table navigation keeps up to 32 cursor boundaries and 1 MiB of estimated
 key data per table tab. A larger single key bypasses the cache. Missing
 boundaries use offset pagination. These estimates include buffer capacities
-and exclude allocator and map overhead. Neither cache evicts console output,
+and exclude allocator and map overhead. These caches do not evict console output,
 export files or staged edits. No user SQL runs to rebuild a preview.
+
+### Large workspace measurements
+
+Local Linux release tests on December 21, 2026 used in-memory SQLite.
+Timings are medians of 11 samples. For a million integer primary keys and
+100 rows per read, the cursor measurements start with a known boundary
+from the previous page. A direct jump still uses an offset.
+
+| Starting offset | Offset read | Cursor read |
+| ---: | ---: | ---: |
+| 0 | 0.12 ms | First page |
+| 500,000 | 3.57 ms | 0.13 ms |
+| 999,900 | 7.32 ms | 0.14 ms |
+
+A SQLite view with 500 rows, 200 columns and 500 ASCII characters per cell retained 79
+rows and 7,900,000 bytes of cell text on the first page. The
+[workspace regression tests](../../crates/harbor-gpui/src/workspace/ui_tests/history.rs)
+check all 500 IDs on a separate 80-column table, including Previous and Back.
+
+The 20-table reconnect test reached its first usable grid in 18.9 ms
+with 19 reads deferred and one draft preserved. No interactive lock wait
+reached the 10 ms diagnostics threshold. The median peak resident size was
+65.5 MiB for the entire test process, including the side-by-side and draft
+checks. This fixture uses one row per table and excludes database login.
+
+A separate completion workload with 1,000 tables and 40 unique fields per table produced 40
+items for `SELECT field_1_` in 0.76 ms and 40,001 items for `SELECT f`
+in 20.19 ms. Those timings cover candidate construction only. Large
+completion menus remain a separate performance issue.
 
 ## Measure grid operations
 
@@ -250,6 +316,13 @@ primary workspace writes snapshots atomically. A draft awaiting its table
 survives an unrelated profile or an offline close. Matching uses the profile,
 account, host, port, socket, database and table. A tab ID or visible row
 position alone cannot establish identity.
+
+Choose the snapshot destination before constructing tabs. Version 1 accepts
+legacy unversioned snapshots. When loading fails or the version is newer,
+keep the original file untouched and use a sibling recovery file for every
+write, including close and quit. Prefer an existing recovery session. If
+there is none, retry decoding without the layout and apply the same version
+and recovery settings as a normal load.
 
 Recovered requests retain their original keys and row versions. Harbor
 regenerates the preview and requires an explicit Apply. Version checks can

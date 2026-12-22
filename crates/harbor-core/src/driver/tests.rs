@@ -118,6 +118,7 @@ impl Connection for Shared {
         Ok(TransactionState {
             active: Some(self.lock().unwrap().active),
             autocommit: Some(true),
+            failed: false,
         })
     }
     fn catalog(&mut self) -> Result<&mut dyn CatalogReader, DatabaseError> {

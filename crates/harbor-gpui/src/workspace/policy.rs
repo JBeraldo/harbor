@@ -1,4 +1,4 @@
-use super::{App, Decision, Tab, Workspace};
+use super::{App, Decision, SourceId, Tab, Workspace};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct WorkspacePolicy {
@@ -13,7 +13,7 @@ impl WorkspacePolicy {
         } else if transaction == Decision::Block {
             Some("Commit or roll back before disconnecting.")
         } else if dirty {
-            Some("Apply or discard table edits before switching connections.")
+            Some("Apply or discard table edits before disconnecting.")
         } else {
             None
         };
@@ -39,6 +39,15 @@ pub(super) struct Activity {
 }
 
 impl Activity {
+    fn include_tab(&mut self, tab: &Tab, cx: &App) {
+        self.busy_tabs += usize::from(tab.busy(cx));
+        if let Tab::Table { view, .. } = tab {
+            let table = view.read(cx);
+            self.editing |= table.editing();
+            self.dirty_table |= table.dirty();
+        }
+    }
+
     pub(super) fn busy(self) -> bool {
         self.file_busy || self.database_busy || self.explorer_busy || self.busy_tabs != 0
     }
@@ -59,32 +68,51 @@ impl Activity {
 
 impl Workspace {
     pub(super) fn activity(&self, cx: &App) -> Activity {
-        let mut activity = Activity {
-            file_busy: self.file_busy,
-            database_busy: self.database_busy,
-            explorer_busy: self.explorer.read(cx).busy(),
-            ..Default::default()
-        };
-        for tab in &self.tabs {
-            activity.busy_tabs += usize::from(tab.busy(cx));
-            if let Tab::Table { view, .. } = tab {
-                let table = view.read(cx);
-                activity.editing |= table.editing();
-                activity.dirty_table |= table.dirty();
-            }
+        self.activity_for(self.active_source(), cx)
+    }
+
+    pub(super) fn activity_for(&self, id: SourceId, cx: &App) -> Activity {
+        let mut activity = self.source_activity(id, cx);
+        for tab in self.tabs.iter().filter(|t| t.source() == id) {
+            activity.include_tab(tab, cx);
         }
         activity
     }
 
-    pub(super) fn policy(&self, cx: &App) -> WorkspacePolicy {
-        self.policy_for(self.activity(cx))
+    fn source_activity(&self, id: SourceId, cx: &App) -> Activity {
+        let source = &self.sources[&id];
+        Activity {
+            file_busy: self.file_busy,
+            database_busy: source.database_busy,
+            explorer_busy: source.explorer.read(cx).busy(),
+            ..Default::default()
+        }
     }
 
-    pub(super) fn policy_for(&self, activity: Activity) -> WorkspacePolicy {
+    pub(super) fn activities(&self, cx: &App) -> std::collections::BTreeMap<SourceId, Activity> {
+        let mut activities: std::collections::BTreeMap<_, _> = self
+            .sources
+            .keys()
+            .map(|&id| (id, self.source_activity(id, cx)))
+            .collect();
+        for tab in &self.tabs {
+            if let Some(activity) = activities.get_mut(&tab.source()) {
+                activity.include_tab(tab, cx);
+            }
+        }
+        activities
+    }
+
+    pub(super) fn policy(&self, id: SourceId, cx: &App) -> WorkspacePolicy {
+        self.policy_for(id, self.activity_for(id, cx))
+    }
+
+    pub(super) fn policy_for(&self, id: SourceId, activity: Activity) -> WorkspacePolicy {
         WorkspacePolicy::new(
             activity.busy(),
             activity.table_dirty(),
-            self.connection
+            self.sources[&id]
+                .connection
                 .as_ref()
                 .map_or(Decision::Allow, |c| c.session.policy().switch),
         )

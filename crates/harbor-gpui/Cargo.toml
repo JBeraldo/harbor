@@ -7,7 +7,6 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
-regex = "1"
 harbor-core = { path = "../harbor-core" }
 gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "tree-sitter-sql"] }
 dirs = "7"
@@ -16,7 +15,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 uuid = { version = "1", features = ["v4"] }
 rfd = "0.18"
-sqlformat = "0.5"
 lsp-types = "0.97"
 tempfile = "3"
 

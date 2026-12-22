@@ -8,10 +8,15 @@ pub(super) enum SessionState {
 pub struct TransactionState {
     pub active: Option<bool>,
     pub autocommit: Option<bool>,
+    /// The server requires rollback (possibly to a savepoint) before more work.
+    pub failed: bool,
 }
 
 impl TransactionState {
     pub fn label(self) -> &'static str {
+        if self.failed {
+            return "Transaction failed · Roll back or return to a savepoint";
+        }
         match (self.active, self.autocommit) {
             (Some(true), Some(false)) => "Transaction open · Manual",
             (Some(true), _) => "Transaction open",
@@ -35,6 +40,7 @@ fn transaction_policy_distinguishes_unknown_from_idle() {
         let state = TransactionState {
             active,
             autocommit: Some(true),
+            failed: false,
         };
         let policy = state.policy(false);
         assert_eq!(policy.switch, switch);
@@ -53,6 +59,23 @@ pub enum Decision {
     Block,
 }
 
+#[test]
+fn failed_transaction_allows_only_rollback() {
+    let state = TransactionState {
+        active: Some(true),
+        autocommit: Some(true),
+        failed: true,
+    };
+    let policy = state.policy(false);
+    assert!(!TransactionCommand::Commit.allowed(policy));
+    assert!(!TransactionCommand::Begin.allowed(policy));
+    assert!(TransactionCommand::Rollback.allowed(policy));
+    assert_eq!(policy.switch, Decision::Block);
+    assert_eq!(policy.restore, Decision::Block);
+    assert_eq!(policy.close, Decision::Confirm);
+    assert!(state.label().contains("failed"));
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum TransactionCommand {
     Begin,
@@ -64,7 +87,8 @@ impl TransactionCommand {
     pub fn allowed(self, policy: TransactionPolicy) -> bool {
         (match self {
             Self::Begin => policy.begin,
-            Self::Commit | Self::Rollback => policy.finish,
+            Self::Commit => policy.commit,
+            Self::Rollback => policy.rollback,
         }) == Decision::Allow
     }
 }
@@ -75,7 +99,8 @@ pub struct TransactionPolicy {
     pub close: Decision,
     pub begin: Decision,
     pub restore: Decision,
-    pub finish: Decision,
+    pub commit: Decision,
+    pub rollback: Decision,
 }
 
 impl TransactionState {
@@ -86,6 +111,11 @@ impl TransactionState {
             Some(false) => Allow,
             None => Confirm,
         };
+        let finish = if self.active == Some(false) {
+            Block
+        } else {
+            Allow
+        };
         TransactionPolicy {
             switch,
             close: if switch == Allow { Allow } else { Confirm },
@@ -95,11 +125,8 @@ impl TransactionState {
                 Block
             },
             restore: if read_only { Block } else { switch },
-            finish: if self.active == Some(false) {
-                Block
-            } else {
-                Allow
-            },
+            commit: if self.failed { Block } else { finish },
+            rollback: finish,
         }
     }
 }

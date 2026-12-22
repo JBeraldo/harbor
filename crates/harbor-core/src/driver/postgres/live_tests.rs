@@ -123,6 +123,81 @@ fn transactions_catalog_and_statement_errors() {
 
 #[test]
 #[ignore = "requires disposable POSTGRES_TEST_URL"]
+fn failed_transaction_rejects_commit_until_rollback_or_savepoint_recovery() {
+    use TransactionCommand::*;
+    let (profile, password) = profile();
+    let session = session(profile, password);
+    let send = |cmd| session.begin_query("tx".into()).unwrap().transaction(cmd);
+    success(
+        &session,
+        "CREATE TEMP TABLE commit_check(id int PRIMARY KEY)",
+    );
+    for recover in [false, true] {
+        send(Begin).unwrap();
+        success(&session, "INSERT INTO commit_check VALUES (1)");
+        success(&session, "SAVEPOINT before_error");
+        assert!(run(&session, "SELECT 1/0").batch.error.is_some());
+        assert!(matches!(send(Commit), Err(DatabaseError::Transaction(_))));
+        for sql in [
+            "COMMIT",
+            "/* finish */ ; end work;",
+            "COMMIT; SELECT $$text$$",
+        ] {
+            assert!(matches!(
+                session.begin_query("sql".into()).unwrap().execute(sql),
+                Err(DatabaseError::Transaction(_))
+            ));
+        }
+        assert!(!Commit.allowed(session.policy()));
+        assert!(Rollback.allowed(session.policy()));
+        assert_eq!(session.transaction().active, Some(true));
+        assert!(session.transaction().failed);
+        if recover {
+            success(&session, "ROLLBACK TO SAVEPOINT before_error");
+            assert!(Commit.allowed(session.policy()));
+            send(Commit).unwrap();
+        } else {
+            send(Rollback).unwrap();
+        }
+        assert_eq!(session.transaction().active, Some(false));
+        assert!(!session.transaction().failed);
+        let result = success(&session, "SELECT count(*) FROM commit_check");
+        assert_eq!(result.results[0].rows, [[if recover { "1" } else { "0" }]]);
+    }
+}
+
+#[test]
+#[ignore = "requires disposable POSTGRES_TEST_URL"]
+fn table_read_errors_can_abort_an_explicit_transaction() {
+    let (profile, password) = profile();
+    let db = profile.database.clone();
+    let session = session(profile, password);
+    success(&session, "BEGIN");
+    let page = TablePageQuery {
+        database: &db,
+        schema: Some("pg_catalog"),
+        table: "pg_namespace",
+        filter_expression: Some("1/0 = 0"),
+        sort_column: None,
+        sort_descending: false,
+        offset: 0,
+        page_size: 1,
+        equality_filters: &[],
+        cell_filters: &[],
+        cursor: None,
+    };
+    assert!(matches!(
+        session.read_page(page, false),
+        Err(DatabaseError::Postgres(_))
+    ));
+    assert!(session.transaction().failed);
+    assert!(!TransactionCommand::Commit.allowed(session.policy()));
+    success(&session, "ROLLBACK");
+    assert!(!session.transaction().failed);
+}
+
+#[test]
+#[ignore = "requires disposable POSTGRES_TEST_URL"]
 fn text_results_are_bounded_and_spooled() {
     let (profile, password) = profile();
     let session = session(profile, password);
@@ -521,4 +596,78 @@ fn postgres_backup_round_trip() -> Result<(), DatabaseError> {
     );
     success(&session, &format!("DROP SCHEMA {schema} CASCADE"));
     Ok(())
+}
+
+#[test]
+#[ignore = "requires disposable POSTGRES_TEST_URL"]
+fn budgeted_keysets_follow_the_last_retained_row() {
+    let (profile, password) = profile();
+    let db = profile.database.clone();
+    let session = session(profile, password);
+    let fields = (0..40)
+        .map(|i| format!(", repeat('x', 500) AS c{i}"))
+        .collect::<String>();
+    success(&session, &format!("BEGIN;
+        CREATE TABLE public.harbor_wide AS SELECT n AS id, n % 2 AS tag, n AS nullable{fields} FROM generate_series(1,500) n;
+        ALTER TABLE public.harbor_wide ADD PRIMARY KEY(id), ALTER COLUMN tag SET NOT NULL;"));
+    let query = || TablePageQuery {
+        database: &db,
+        schema: Some("public"),
+        table: "harbor_wide",
+        filter_expression: None,
+        sort_column: Some("tag"),
+        sort_descending: true,
+        offset: 0,
+        page_size: 500,
+        equality_filters: &[],
+        cell_filters: &[],
+        cursor: None,
+    };
+    let first = session.read_page(query(), false).unwrap();
+    let count = first.results.rows.len();
+    assert!((1..500).contains(&count));
+    assert_eq!(first.next_offset, Some(count as u64));
+    assert_eq!(first.results.row_keys.len(), count);
+    assert_eq!(first.results.row_versions.len(), count);
+    let cursor = first.cursor.unwrap();
+    let next = session
+        .read_page(
+            TablePageQuery {
+                offset: 999,
+                cursor: Some(&cursor),
+                ..query()
+            },
+            false,
+        )
+        .unwrap();
+    assert!(next.next_offset.is_none());
+    let ids = first
+        .results
+        .rows
+        .iter()
+        .chain(&next.results.rows)
+        .map(|r| r[0].parse::<usize>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        (1..=500)
+            .step_by(2)
+            .chain((2..=500).step_by(2))
+            .collect::<Vec<_>>()
+    );
+    let fallback = session
+        .read_page(
+            TablePageQuery {
+                sort_column: Some("nullable"),
+                offset: 2,
+                cursor: Some(&cursor),
+                page_size: 2,
+                ..query()
+            },
+            false,
+        )
+        .unwrap();
+    assert!(fallback.cursor.is_none());
+    assert_eq!(fallback.results.rows[0][0], "498");
+    success(&session, "ROLLBACK");
 }

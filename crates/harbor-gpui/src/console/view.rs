@@ -29,13 +29,13 @@ impl Console {
                 .is_none_or(|c| c.session.disconnected());
         let connection = self.connection.as_ref();
         let connected = connection.is_some();
-        let mysql = connection.is_some_and(|c| c.info.engine.is_mysql_family());
+        let can_switch = connection.is_some_and(|c| c.info.engine.capabilities().switch_database);
         let owner = cx.weak_entity();
         let db = connection
             .and_then(|c| c.database.clone())
             .unwrap_or_else(|| "Select database".into());
         let select = tool("select-db", db, IconName::ChevronDown)
-            .disabled(locked || !mysql)
+            .disabled(locked || !can_switch)
             .dropdown_menu(move |menu, _, cx| {
                 let mut menu = choice_menu(menu).accessibility_label("Select database");
                 let Some(view) = owner.upgrade() else {

@@ -17,7 +17,7 @@ use harbor_core::{
     query::history::QueryHistoryStore,
     transfer::export_query_result,
 };
-pub use inspector::{CloseInspector, EditInspector, Inspector};
+pub use inspector::{CloseInspector, EditInspector, Inspector, json_container};
 
 use std::{rc::Rc, sync::Arc, time::Instant};
 use tempfile::NamedTempFile;
@@ -80,6 +80,7 @@ pub struct Console {
     database_known: bool,
     locked: bool,
     completions: Rc<sql::Completions>,
+    completion_generation: Option<u64>,
     execution: Option<Execution>,
     running: Option<String>,
     cancelling: bool,
@@ -139,6 +140,7 @@ impl Console {
             welcome,
             connection: None,
             completions,
+            completion_generation: None,
             database_known: true,
             locked: false,
             execution: None,
@@ -251,8 +253,22 @@ impl Console {
         cx.notify();
     }
 
-    fn refresh_completions(&self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_completions_if_stale(&mut self, cx: &mut Context<Self>) {
+        let generation = self
+            .connection
+            .as_ref()
+            .map(|c| c.session.completion_generation());
+        if generation != self.completion_generation {
+            self.refresh_completions(cx);
+        }
+    }
+
+    fn refresh_completions(&mut self, cx: &mut Context<Self>) {
         self.completions.0.replace(Arc::default());
+        self.completion_generation = self
+            .connection
+            .as_ref()
+            .map(|c| c.session.completion_generation());
         let Some(connection) = self.connection.clone() else {
             return;
         };
@@ -261,6 +277,7 @@ impl Console {
         };
         let session = connection.session;
         let current = Arc::downgrade(&session);
+        let generation = session.completion_generation();
         let database = db.clone();
         let task = cx.background_spawn(async move { session.completions(&database) });
         cx.spawn(async move |this, cx| {
@@ -270,6 +287,10 @@ impl Console {
                     && c.database.as_ref() == Some(&db)
                     && current.ptr_eq(&Arc::downgrade(&c.session))
                 {
+                    if c.session.completion_generation() != generation {
+                        this.refresh_completions(cx);
+                        return;
+                    }
                     match result {
                         Ok(schema) => *this.completions.0.borrow_mut() = schema,
                         Err(e) => cx.emit(Event::Message(format!(
@@ -296,7 +317,10 @@ impl Console {
         if source.trim().is_empty() {
             return;
         }
-        let formatted = sql::format(&source, self.connection.as_ref().map(|c| &c.info.engine));
+        let formatted = harbor_core::sql::console::format(
+            &source,
+            self.connection.as_ref().map(|c| &c.info.engine),
+        );
         self.editor.update(cx, |editor, cx| {
             let selection = editor.selected_range();
             let len = formatted.len();
@@ -329,18 +353,8 @@ impl Console {
         if sql.is_empty() {
             return self.warn("Enter a query first.", cx);
         }
-        let sqlite = connection.info.engine == harbor_core::connection::DatabaseEngine::Sqlite;
-        let sql = if explain && sqlite {
-            format!("EXPLAIN QUERY PLAN {sql}")
-        } else if explain
-            && connection.info.engine == harbor_core::connection::DatabaseEngine::Postgres
-        {
-            if !connection.session.read_only_query(sql) {
-                return self.warn("Select a single read query to explain.", cx);
-            }
-            format!("EXPLAIN {sql}")
-        } else if explain {
-            match sql::explain(sql) {
+        let sql = if explain {
+            match connection.session.explain_sql(connection.info.engine, sql) {
                 Ok(sql) => sql,
                 Err(e) => return self.warn(e, cx),
             }
@@ -349,13 +363,12 @@ impl Console {
         };
         let production = connection.session.production();
         let read_only_query = connection.session.read_only_query(&sql);
-        if explain && sqlite && !read_only_query {
-            return self.warn("Select a single read query to explain.", cx);
-        }
         if connection.session.read_only() && !read_only_query {
             return self.warn("Read-only connection. Run one read query at a time.", cx);
         }
-        if !sql::confirm(&sql, connection.info.engine) && (!production || read_only_query) {
+        if !harbor_core::sql::console::confirm(&sql, connection.info.engine)
+            && (!production || read_only_query)
+        {
             return self.run(sql, window, cx);
         }
         self.confirming = true;
@@ -407,6 +420,61 @@ mod database_ui_tests {
         session::DatabaseSession,
     };
     use std::time::Duration;
+
+    #[gpui_kit::test]
+    async fn completions_refresh_after_schema_changes(cx: &mut TestAppContext) {
+        use harbor_core::profiles::{ConnectionProfile, ProfileStore};
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path().join("profiles.json"));
+        store
+            .save_profile(
+                ConnectionProfile::sqlite("test".into(), "Test".into(), ":memory:".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        let (session, info) =
+            harbor_core::session::DatabaseSession::connect(&store, "test", None).unwrap();
+        let session = Arc::new(session);
+        session
+            .begin_query("setup".into())
+            .unwrap()
+            .execute("CREATE TABLE old(id INT)")
+            .unwrap();
+        let connection = Connection {
+            profile_id: "test".into(),
+            database: info.selected_database.clone(),
+            info: Arc::new(info),
+            session: session.clone(),
+        };
+        cx.update(crate::init);
+        let mut console = None;
+        let handle = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| Console::new(String::new(), Some(connection), window, cx));
+            console = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let console = console.unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            console.read(cx).completions.0.borrow().contains_key("old")
+        })
+        .await;
+        session
+            .begin_query("ddl".into())
+            .unwrap()
+            .execute("CREATE TABLE recent(id INT)")
+            .unwrap();
+        cx.update(|cx| console.update(cx, |view, cx| view.refresh_completions_if_stale(cx)));
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            console
+                .read(cx)
+                .completions
+                .0
+                .borrow()
+                .contains_key("recent")
+        })
+        .await;
+    }
 
     #[gpui_kit::test]
     #[ignore = "requires MYSQL_TEST_URL pointing to a disposable MySQL or MariaDB database"]

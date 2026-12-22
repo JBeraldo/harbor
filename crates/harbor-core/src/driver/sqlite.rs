@@ -276,6 +276,7 @@ impl Connection for Live {
         Ok(TransactionState {
             autocommit: Some(auto),
             active: Some(!auto),
+            failed: false,
         })
     }
     fn catalog(&mut self) -> Result<&mut dyn CatalogReader, DatabaseError> {

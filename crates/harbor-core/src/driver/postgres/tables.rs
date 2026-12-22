@@ -2,7 +2,7 @@ use super::*;
 use crate::table::changes;
 use crate::transfer::stream::{Field, Output};
 use crate::{
-    database::{MAX_CELL_CHARS, MAX_RESULT_ROWS, SqlValue},
+    database::{Keyset, MAX_CELL_CHARS, MAX_RESULT_ROWS, Selection, SqlValue},
     sql::{quote_standard_identifier as quote, validate_filter},
     table::metadata::{
         CheckInfo, ColumnInfo, ForeignKey, ForeignKeyRules, IndexInfo, TableDetails,
@@ -45,21 +45,18 @@ impl Tables for Live {
                 "Invalid PostgreSQL page size or offset".into(),
             ));
         }
-        let (metadata, mut sql, args) = self.selection(&page, true)?;
-        sql.push_str(&format!(
-            " LIMIT {} OFFSET {}",
-            page.page_size + 1,
-            page.offset
-        ));
+        let Selection {
+            metadata,
+            sql,
+            args,
+            keyset,
+        } = self.selection(&page, true)?;
         let results = self.run(async {
             let rows = self.client.query_raw(&sql, args.iter()).await?;
             results::collect_page(rows, &metadata, page.page_size).await
         })??;
-        Ok(TablePage {
-            metadata,
-            results,
-            cursor: None,
-        })
+        let cursor = keyset.next(&results);
+        TablePage::new(page.offset, metadata, results, cursor)
     }
 
     fn structure(
@@ -453,7 +450,7 @@ impl Live {
         &mut self,
         page: &TablePageQuery<'a>,
         preview: bool,
-    ) -> Result<(TableMetadata, String, Vec<Key<'a>>), DatabaseError> {
+    ) -> Result<Selection<Key<'a>>, DatabaseError> {
         let mut conditions = Vec::new();
         if let Some(filter) = page
             .filter_expression
@@ -510,6 +507,29 @@ impl Live {
             );
         }
 
+        let order = metadata
+            .order_columns(page.sort_column, page.sort_descending)
+            .map_err(DatabaseError::Validation)?;
+        // Only use types with a lossless text round trip and native ordering.
+        let keyset = Keyset::new(&metadata, &order, |column| {
+            !text_order.contains(&column.name)
+                && matches!(
+                    column.column_type.as_str(),
+                    "smallint" | "integer" | "bigint" | "text" | "uuid" | "boolean"
+                )
+        });
+        let seek = keyset.seek(page, |value| {
+            let SqlValue::Text(value) = value else {
+                return Err(DatabaseError::Validation(
+                    "Invalid PostgreSQL cursor".into(),
+                ));
+            };
+            args.push(Key(value));
+            Ok(format!("${}", args.len()))
+        })?;
+        let use_offset = seek.is_none();
+        conditions.extend(seek);
+
         // Bound each preview on the server. The extra character and row tell
         // the grid which cells are shortened and whether another page exists.
         let mut projection = metadata
@@ -539,9 +559,6 @@ impl Live {
             sql.push_str(" WHERE ");
             sql.push_str(&conditions.join(" AND "));
         }
-        let order = metadata
-            .order_columns(page.sort_column, page.sort_descending)
-            .map_err(DatabaseError::Validation)?;
         let mut ordering = Vec::new();
         for field in order {
             // Some PostgreSQL types (notably json and xml) have no btree
@@ -559,7 +576,18 @@ impl Live {
             sql.push_str(" ORDER BY ");
             sql.push_str(&ordering.join(", "));
         }
-        Ok((metadata, sql, args))
+        if preview {
+            sql.push_str(&format!(" LIMIT {}", page.page_size + 1));
+            if use_offset {
+                sql.push_str(&format!(" OFFSET {}", page.offset));
+            }
+        }
+        Ok(Selection {
+            metadata,
+            sql,
+            args,
+            keyset,
+        })
     }
 }
 
@@ -570,7 +598,12 @@ impl Live {
         cancel: &AtomicBool,
         update: &mut dyn FnMut(Progress),
     ) -> Result<Outcome, DatabaseError> {
-        let (meta, sql, args) = self.selection(&r.selection(), false)?;
+        let Selection {
+            metadata: meta,
+            sql,
+            args,
+            ..
+        } = self.selection(&r.selection(), false)?;
         let schema = self.schema_for(r.selection().namespace())?;
         let target = DatabaseEngine::Postgres.qualified_name(&schema, &r.table);
         crate::transfer::export_file(r, cancel, update, |file, checkpoint| {

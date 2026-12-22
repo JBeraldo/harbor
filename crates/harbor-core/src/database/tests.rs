@@ -702,3 +702,60 @@ fn preview_budget_spans_results_without_losing_exports_or_later_errors() {
     drop(conn);
     server.finish();
 }
+
+#[test]
+#[ignore = "requires MYSQL_TEST_URL pointing to a disposable MySQL database"]
+fn byte_limited_pages_seek_after_the_last_retained_mysql_row() {
+    let url = std::env::var("MYSQL_TEST_URL").unwrap();
+    let mut conn = Conn::new(mysql::Opts::from_url(&url).unwrap()).unwrap();
+    let db: String = conn.query_first("SELECT DATABASE()").unwrap().unwrap();
+    let table = format!("wide_{}", uuid::Uuid::new_v4().simple());
+    let fields = (0..40).map(|i| format!(", c{i} TEXT")).collect::<String>();
+    conn.query_drop(format!("CREATE TABLE {table}(id INT PRIMARY KEY{fields})"))
+        .unwrap();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let values = (1..=500)
+            .map(|i| format!("({i}{})", ", REPEAT('x',500)".repeat(40)))
+            .collect::<Vec<_>>();
+        conn.query_drop(format!("INSERT INTO {table} VALUES {}", values.join(",")))
+            .unwrap();
+        let metadata = load_metadata(&mut conn, &db, &table).unwrap();
+        let request = || TablePageQuery {
+            database: &db,
+            schema: None,
+            table: &table,
+            filter_expression: None,
+            sort_column: None,
+            sort_descending: false,
+            page_size: 500,
+            offset: 0,
+            equality_filters: &[],
+            cell_filters: &[],
+            cursor: None,
+        };
+        let (first, cursor) = read_table_page(&mut conn, &metadata, request()).unwrap();
+        assert!((1..500).contains(&first.rows.len()));
+        assert!(first.truncated);
+        let cursor = cursor.unwrap();
+        let (second, _) = read_table_page(
+            &mut conn,
+            &metadata,
+            TablePageQuery {
+                offset: 999,
+                cursor: Some(&cursor),
+                ..request()
+            },
+        )
+        .unwrap();
+        assert!(!second.truncated);
+        let ids = first
+            .rows
+            .iter()
+            .chain(&second.rows)
+            .map(|r| r[0].parse::<usize>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, (1..=500).collect::<Vec<_>>());
+    }));
+    conn.query_drop(format!("DROP TABLE {table}")).unwrap();
+    outcome.unwrap();
+}
